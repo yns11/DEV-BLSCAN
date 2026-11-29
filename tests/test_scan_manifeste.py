@@ -104,7 +104,7 @@ def test_les_jobs_trouvent_bl_core_dans_le_depot_sans_copie():
     scripts, donc plus de mélange de versions après une mise à jour.
 
     Vérifié dans un sous-processus qui ne connaît QUE le dossier des scripts,
-    comme une tâche « Python script » réelle."""
+    comme une tâche de job réelle."""
     import subprocess
 
     code = (
@@ -120,6 +120,82 @@ def test_les_jobs_trouvent_bl_core_dans_le_depot_sans_copie():
                               env={"PATH": "/usr/bin:/bin", "BL_ENVIRONMENT": "local"})
     assert resultat.returncode == 0, resultat.stderr
     assert str(ROOT / "shared" / "bl_core") in resultat.stdout
+
+
+NOTEBOOKS_JOBS = ("ingestion_scans", "traitement_scans", "sync_referentiels_erp",
+                  "rapports_activite", "maintenance", "simulation_donnees")
+
+
+def test_les_scripts_de_jobs_sont_des_notebooks_format_source():
+    """Dans un dossier Git Databricks, un `.py` qui commence par
+    `# Databricks notebook source` EST un notebook : la tâche « Notebook » le
+    lance tel quel. Sans cet en-tête, il faudrait le convertir à la main dans
+    l'espace de travail — une modification locale qui bloque le « pull »
+    suivant. `common.py`, lui, doit rester un module importable."""
+    for nom in NOTEBOOKS_JOBS:
+        lignes = (ROOT / "jobs" / f"{nom}.py").read_text().splitlines()
+        assert lignes[0] == "# Databricks notebook source", nom
+        assert lignes[1].startswith("# MAGIC %pip install "), nom
+        assert "# COMMAND ----------" in lignes[:6], nom
+    assert not (ROOT / "jobs" / "common.py").read_text().startswith("# Databricks")
+    # Tout script de jobs/ est soit un notebook déclaré, soit common.py.
+    presents = {f.stem for f in (ROOT / "jobs").glob("*.py")}
+    assert presents == set(NOTEBOOKS_JOBS) | {"common"}
+
+
+def test_les_notebooks_installent_les_versions_de_l_application():
+    """La cellule %pip des jobs et requirements.txt de l'application doivent
+    épingler les MÊMES versions : jobs et application partagent `bl_core`."""
+    epingles = {}
+    for ligne in (ROOT / "src/app_administration/requirements.txt").read_text().splitlines():
+        if "==" in ligne and not ligne.startswith("#"):
+            nom, version = ligne.strip().split("==")
+            epingles[nom] = version
+    cellules = set()
+    for nom in NOTEBOOKS_JOBS:
+        cellule = (ROOT / "jobs" / f"{nom}.py").read_text().splitlines()[1]
+        cellules.add(cellule)
+        for paquet in cellule.split()[4:]:
+            if "==" in paquet:
+                nom_paquet, version = paquet.split("==")
+                assert epingles[nom_paquet] == version, (nom, paquet)
+    assert len(cellules) == 1, "les six notebooks doivent installer la même liste"
+    cellule = cellules.pop()
+    for requis in ("psycopg[binary]", "psycopg-pool", "pymupdf", "fpdf2"):
+        assert f" {requis}==" in cellule, requis
+    # Jamais streamlit ni databricks-sdk : le premier n'a rien à faire dans un
+    # job, le second est fourni par l'environnement serverless.
+    for nom in NOTEBOOKS_JOBS:
+        cellule = (ROOT / "jobs" / f"{nom}.py").read_text().splitlines()[1]
+        assert "streamlit" not in cellule and "databricks-sdk" not in cellule
+
+
+def test_le_depot_passe_avant_une_ancienne_copie_de_bl_core(tmp_path):
+    """Cas réel : une copie `jobs/bl_core/` d'une version antérieure est restée
+    dans le dossier Git. Elle ne doit plus prendre le dessus sur
+    `shared/bl_core` — sinon le job tourne avec un mélange de versions."""
+    import shutil
+    import subprocess
+
+    (tmp_path / "jobs").mkdir()
+    shutil.copy(ROOT / "jobs" / "common.py", tmp_path / "jobs" / "common.py")
+    (tmp_path / "jobs" / "bl_core").mkdir()
+    (tmp_path / "jobs" / "bl_core" / "__init__.py").write_text("ORIGINE = 'ancienne copie'\n")
+    (tmp_path / "shared" / "bl_core").mkdir(parents=True)
+    (tmp_path / "shared" / "bl_core" / "__init__.py").write_text("ORIGINE = 'depot'\n")
+    code = (
+        "import sys, types\n"
+        "for nom in ('databricks', 'databricks.sdk'):\n"
+        "    sys.modules[nom] = types.ModuleType(nom)\n"
+        "sys.modules['databricks.sdk'].WorkspaceClient = object\n"
+        f"sys.path.insert(0, {str(tmp_path / 'jobs')!r})\n"
+        "import common, bl_core\n"
+        "print(bl_core.ORIGINE)\n")
+    resultat = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                              text=True, cwd="/", timeout=60,
+                              env={"PATH": "/usr/bin:/bin", "BL_ENVIRONMENT": "local"})
+    assert resultat.returncode == 0, resultat.stderr
+    assert resultat.stdout.strip() == "depot"
 
 
 def test_app_yaml_ne_contient_aucune_url_de_webhook():

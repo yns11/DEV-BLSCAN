@@ -244,15 +244,25 @@ saisi à la main, qui doit posséder un rôle Postgres et des droits.
 
 ## Étape 7 — Le code des jobs
 
-**Recommandé : faire pointer les jobs sur le dossier Git du dépôt.** Dans
-chaque tâche, le chemin du script est celui du dépôt cloné dans l'espace de
-travail, par exemple `…/DEV-BLSCAN/jobs/traitement_scans.py`. Rien à copier :
-`common.py` ajoute de lui-même `../shared` au chemin de recherche, et les jobs
-trouvent `shared/bl_core` tels qu'ils sont dans le dépôt. Un « git pull » du
-dossier met alors à jour l'application **et** les jobs.
+**Les jobs tournent directement depuis le dossier Git du dépôt.** Les six
+scripts de `jobs/` sont des **notebooks Databricks au format source** (première
+ligne `# Databricks notebook source`) : le dossier Git les affiche comme des
+notebooks, sans extension — `…/DEV-BLSCAN/jobs/traitement_scans`. Il n'y a
+**rien à convertir, rien à copier** :
 
-Variante d'origine, toujours acceptée : un dossier à plat contenant les scripts
-et une copie de `bl_core/` à côté d'eux. Elle oblige à recopier `bl_core` à
+* chaque notebook installe ses dépendances dans sa première cellule (`%pip`) ;
+* `common.py` place de lui-même `../shared` en tête du chemin de recherche, et
+  les jobs utilisent `shared/bl_core` tel qu'il est dans le dépôt.
+
+Un « pull » du dossier met alors à jour l'application **et** les jobs.
+
+> Ne convertissez pas ces fichiers à la main (« Convert to notebook ») et ne
+> déposez pas de copie `jobs/bl_core/` dans le dossier Git : ce sont des
+> modifications locales qui restent sur place et finissent par bloquer ou
+> fausser la mise à jour suivante.
+
+Variante d'origine, toujours acceptée hors dossier Git : un dossier à plat
+contenant les scripts et une copie de `bl_core/` à côté d'eux. Elle oblige à recopier `bl_core` à
 chaque mise à jour, d'où l'avertissement ci-dessous.
 
 `cache.py` bascule automatiquement sur `functools.lru_cache` hors application.
@@ -272,15 +282,20 @@ même** `decision.py` et le même `extraction.py`.
 
 ## Étape 8 — Créer les jobs
 
-Lakeflow Jobs ▸ *Create job* ▸ tâche **Python script** sur **serverless** :
+Lakeflow Jobs ▸ *Create job* ▸ tâche **Notebook** (source *Workspace*) sur
+**serverless**. Le chemin est celui du notebook dans le dossier Git, **sans
+`.py`** :
 
-| Script | Planification | Rôle |
+| Notebook | Planification | Rôle |
 |---|---|---|
-| `jobs/ingestion_scans.py` | **`*/10 * * * *`** (toutes les 10 min) | Relève la boîte de scan → `scans_recus` |
-| `jobs/traitement_scans.py` | **`5-59/10 * * * *`** (décalé de 5 min) | Analyse IA + décision + création |
-| `jobs/sync_referentiels_erp.py` | quotidien 05h30 | Tiers et DESADV depuis l'ERP |
-| `jobs/rapports_activite.py` | quotidien 03h30 | Rapports PDF échus |
-| `jobs/maintenance.py` | quotidien 04h00 | Verrous, analyses interrompues, purge PDF |
+| `…/DEV-BLSCAN/jobs/ingestion_scans` | **`*/10 * * * *`** (toutes les 10 min) | Relève la boîte de scan → `scans_recus` |
+| `…/DEV-BLSCAN/jobs/traitement_scans` | **`5-59/10 * * * *`** (décalé de 5 min) | Analyse IA + décision + création |
+| `…/DEV-BLSCAN/jobs/sync_referentiels_erp` | quotidien 05h30 | Tiers et DESADV depuis l'ERP |
+| `…/DEV-BLSCAN/jobs/rapports_activite` | quotidien 03h30 | Rapports PDF échus |
+| `…/DEV-BLSCAN/jobs/maintenance` | quotidien 04h00 | Verrous, analyses interrompues, purge PDF |
+
+Les paramètres ci-dessous se saisissent en **Key / Value** dans les
+*Parameters* du job ; le notebook les lit par `dbutils.widgets`.
 
 Avec 15 scans/jour en moyenne et une tolérance de 20 à 30 minutes, ce rythme
 laisse une très large marge : un scan est traité en **15 minutes au pire**
@@ -578,8 +593,11 @@ n'est modifié sur place, donc qu'aucun « git pull » n'entre en conflit.
 2. **Annuler la modification locale d'`app.yaml`** dans le dossier Git
    (fenêtre Git du dossier ▸ `app.yaml` ▸ *Discard changes*). Le fichier du
    dépôt porte déjà la configuration de l'environnement.
-3. **Faire pointer les jobs sur le dépôt** (étape 7) : dans chaque tâche,
-   chemin du script = `$SRC/jobs/<script>.py`.
+3. **Faire pointer les jobs sur le dépôt** (étapes 7 et 8) : dans chaque
+   tâche, type **Notebook**, chemin = `$SRC/jobs/<nom>` (sans `.py`).
+4. **Ne rien laisser de modifié dans le dossier Git** : pas de notebook
+   converti à la main, pas de copie `jobs/bl_core/`. La fenêtre Git du dossier
+   doit afficher « 0 changed files » ; sinon, *Discard changes*.
 
 Pour ne rien notifier dans Teams, laisser `BL_TEAMS_WEBHOOK_RECEPTION` vide
 (c'est le cas) et le paramètre `teams_webhook_reception` du job vide.

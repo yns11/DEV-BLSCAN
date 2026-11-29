@@ -1,7 +1,10 @@
 # Jobs Lakeflow — BLDEMAT-SCAN
 
 Six tâches, à créer dans l'interface Databricks (Lakeflow Jobs ▸ Create job,
-tâche « Python script » sur compute **serverless**). Il n'y a **ni bundle, ni
+tâche « Notebook » sur compute **serverless**). Les six scripts sont des
+**notebooks Databricks au format source** : dans un dossier Git, ils
+apparaissent sans extension (`jobs/traitement_scans`) et s'exécutent tels
+quels, sans conversion. Il n'y a **ni bundle, ni
 job d'envoi de notifications** : les cartes Teams sont publiées directement au
 moment de l'événement.
 
@@ -171,29 +174,24 @@ autre rôle, lui aussi frappable par ce *Run as*.
 
 ## Dépendances
 
-Déclarer dans l'environnement de la tâche serverless :
+Rien à déclarer : la première cellule de chaque notebook les installe.
 
 ```
-psycopg[binary]==3.2.3
-databricks-sdk>=0.81.0
+%pip install --quiet psycopg[binary]==3.2.3 psycopg-pool==3.2.3 pymupdf==1.24.14 fpdf2==2.8.7 pillow pandas
 ```
 
-Pour les tâches qui réutilisent `bl_core` — `ingestion_scans`,
-`traitement_scans`, `rapports_activite` — ajouter :
+Les versions sont les mêmes que celles de l'application
+(`src/app_administration/requirements.txt`) ; un test le vérifie.
+`databricks-sdk`, `pandas` et `pillow` sont fournis par l'environnement
+serverless et ne sont pas réinstallés.
 
-```
-psycopg-pool==3.2.3
-pymupdf==1.24.14        # ingestion_scans, traitement_scans
-pillow                  # traitement_scans
-pandas==2.2.3           # rapports_activite
-fpdf2==2.8.7            # rapports_activite
-```
+`bl_core` n'est pas à copier non plus : `common.py` place `../shared` en tête
+du chemin de recherche. Aucune logique métier n'est dupliquée dans les jobs :
+c'est le **même** `decision.py` et le même `extraction.py` que l'application.
+`cache.py` bascule automatiquement sur `functools.lru_cache` hors application.
 
-Déposer alors `shared/bl_core/` — **en entier**, les 19 fichiers — **à côté** du script dans l'espace de travail
-(ou l'ajouter au `sys.path` de la tâche). Aucune logique métier n'est dupliquée
-dans les jobs : c'est le **même** `decision.py` et le même `extraction.py` que
-l'application. `cache.py` bascule automatiquement sur `functools.lru_cache` hors
-application.
+Hors dossier Git (scripts déposés à plat), poser `shared/bl_core/` — **en
+entier**, les 19 fichiers — à côté des scripts.
 
 ⚠️ **Streamlit n'est PAS installé dans un environnement de tâche.** Les modules
 métier de `bl_core` s'importent sans lui, mais deux modules en dépendent et sont

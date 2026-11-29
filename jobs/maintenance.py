@@ -1,3 +1,8 @@
+# Databricks notebook source
+# MAGIC %pip install --quiet psycopg[binary]==3.2.3 psycopg-pool==3.2.3 pymupdf==1.24.14 fpdf2==2.8.7 pillow pandas
+
+# COMMAND ----------
+
 """Maintenance quotidienne : brouillons, jobs orphelins et file de scans.
 
 Trois nettoyages, dans une seule transaction :

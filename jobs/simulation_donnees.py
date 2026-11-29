@@ -1,3 +1,8 @@
+# Databricks notebook source
+# MAGIC %pip install --quiet psycopg[binary]==3.2.3 psycopg-pool==3.2.3 pymupdf==1.24.14 fpdf2==2.8.7 pillow pandas
+
+# COMMAND ----------
+
 """Jeu de données de simulation BLDEMAT — génération et suppression.
 
 Crée un volume réaliste de BL (5 000 par défaut) et TOUTES les lignes liées

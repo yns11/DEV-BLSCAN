@@ -1,3 +1,8 @@
+# Databricks notebook source
+# MAGIC %pip install --quiet psycopg[binary]==3.2.3 psycopg-pool==3.2.3 pymupdf==1.24.14 fpdf2==2.8.7 pillow pandas
+
+# COMMAND ----------
+
 """Relève de la boîte de scan : mails du copieur → file d'attente Lakebase.
 
 Le multifonction envoie un PDF par passage — un bordereau, ou une pile de

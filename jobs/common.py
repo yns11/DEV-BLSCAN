@@ -18,20 +18,22 @@ logger = logging.getLogger("bl.jobs.common")
 def _rendre_bl_core_importable() -> None:
     """Permet aux jobs de tourner DIRECTEMENT depuis le dépôt.
 
-    Les scripts sont dans `jobs/`, le cœur métier dans `shared/bl_core/`. Tant
-    qu'il fallait recopier `bl_core` à côté des scripts, chaque mise à jour
-    risquait de laisser un mélange de versions. Ici, si aucune copie n'est
-    posée à côté des scripts, on ajoute `../shared` au chemin de recherche :
-    un `git pull` du dossier suffit alors à mettre à jour les jobs.
+    Les notebooks sont dans `jobs/`, le cœur métier dans `shared/bl_core/`.
+    Quand ce dossier existe (dépôt cloné en dossier Git), il est placé EN TÊTE
+    du chemin de recherche : un « pull » suffit à mettre à jour les jobs, et
+    une ancienne copie `jobs/bl_core/` restée sur place ne peut plus prendre
+    le dessus et mélanger deux versions.
 
-    Une copie adjacente, si elle existe, garde la priorité (déploiement
-    « dossier à plat » d'origine) — mais elle n'est plus nécessaire."""
+    Hors dépôt (déploiement « dossier à plat » d'origine), `../shared` n'existe
+    pas : la copie de `bl_core/` posée à côté des scripts est utilisée."""
     ici = Path(__file__).resolve().parent
-    if (ici / "bl_core").is_dir():
-        return
     partage = ici.parent / "shared"
-    if (partage / "bl_core").is_dir() and str(partage) not in sys.path:
-        sys.path.append(str(partage))
+    if not (partage / "bl_core").is_dir():
+        return
+    chemin = str(partage)
+    if chemin in sys.path:
+        sys.path.remove(chemin)
+    sys.path.insert(0, chemin)
 
 
 _rendre_bl_core_importable()
