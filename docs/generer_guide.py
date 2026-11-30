@@ -289,7 +289,8 @@ histoire = [
             ("Rapprochement", "BL et avis d'expédition face à face : ce qui a été "
                               "annoncé sans être reçu, et l'inverse."),
             ("Scans reçus", "Tout ce qui est arrivé du copieur et ce qu'il est "
-                            "devenu, avec le taux de création automatique."),
+                            "devenu, avec le taux de création automatique. "
+                            "« Voir le scan » affiche les pages d'une ligne."),
         ], largeur_1=40 * mm),
         Spacer(1, 3 * mm),
         encadre(

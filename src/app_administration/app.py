@@ -2309,11 +2309,12 @@ def vue_scans_recus() -> None:
         st.info("Aucun scan pour ces critères.")
         return
     df = df.assign(lot=[_lot_scan(ligne) for _, ligne in df.iterrows()])
-    st.dataframe(
+    selection = st.dataframe(
         df[["recu_le", "sens", "nom_fichier", "lot", "nb_pages", "statut",
             "confiance", "motif_validation", "expediteur", "traite_le",
             "traite_par", "tentatives", "erreur"]],
         hide_index=True, width="stretch", height=460,
+        on_select="rerun", selection_mode="single-row", key="grille_scans_recus",
         column_config={
             "recu_le": st.column_config.DatetimeColumn(
                 "Reçu le", format="DD/MM/YYYY HH:mm"),
@@ -2333,6 +2334,63 @@ def vue_scans_recus() -> None:
             "tentatives": st.column_config.NumberColumn("Essais"),
             "erreur": st.column_config.TextColumn("Erreur", width="medium"),
         })
+    lignes = selection.selection.rows if selection and selection.selection else []
+    if not lignes or lignes[0] >= len(df):
+        st.caption("Sélectionnez une ligne pour voir les pages du scan.")
+        return
+    scan = df.iloc[lignes[0]]
+    if st.button("👁️ Voir le scan", type="primary", key="voir_scan_recu"):
+        dialog_voir_scan(int(scan["id"]))
+
+
+@st.dialog("📄 Scan reçu", width="large")
+def dialog_voir_scan(scan_id: int) -> None:
+    """Consultation seule d'un scan du journal : ses pages, telles qu'elles
+    sont arrivées du copieur. Ne prend aucun verrou et ne modifie rien."""
+    rbac.exiger_vue(vue, CTX_RBAC, rbac.LECTURE)
+    try:
+        scan = repository.telecharger_scan(scan_id)
+    except Exception as exc:
+        st.error(f"Lecture du scan impossible : {exc}")
+        return
+    if scan is None:
+        st.info("Ce scan n'existe plus.")
+        return
+    lot = _lot_scan(scan)
+    recu = scan.get("recu_le")
+    recu_txt = f"{recu:%d/%m/%Y à %H:%M}" if hasattr(recu, "strftime") else "—"
+    st.markdown(
+        f"**{scan.get('nom_fichier') or 'scan.pdf'}** · reçu le {recu_txt} · "
+        f"statut **{scan.get('statut')}**"
+        + (" · scan de plusieurs bordereaux" if lot == "lot" else "")
+        + (f" · {lot} du scan d'origine" if lot.startswith("p.") else ""))
+    for libelle, cle in (("Motif", "motif_validation"), ("Erreur", "erreur")):
+        valeur = scan.get(cle)
+        if isinstance(valeur, str) and valeur.strip():
+            st.caption(f"{libelle} : {valeur.strip()}")
+    pdf = scan.get("contenu") or b""
+    if len(pdf) <= 1:
+        st.info("Le PDF de ce scan a été purgé (délai de conservation dépassé). "
+                "Si un BL en est issu, ses pages restent consultables dans la "
+                "vue BL (« Voir les images »).")
+        return
+    try:
+        with st.spinner("Préparation des pages…"):
+            pages = scan_pdf.rasteriser(pdf)
+    except Exception as exc:
+        st.error(f"Ce PDF ne peut pas être affiché : {exc}")
+        pages = []
+    if pages:
+        debut = scan.get("page_debut")
+        etiquettes = None
+        if lot.startswith("p.") and debut is not None and not pd.isna(debut):
+            etiquettes = [f"Page {i + 1} / {len(pages)} — page {int(debut) + i} "
+                          "du scan d'origine" for i in range(len(pages))]
+        ui.visionneuse_images(pages, scan.get("nom_fichier") or "Scan",
+                              etiquettes=etiquettes)
+    st.download_button("⬇️ Télécharger le PDF d'origine", data=pdf,
+                       file_name=scan.get("nom_fichier") or f"scan_{scan_id}.pdf",
+                       mime="application/pdf", key=f"dl_scan_{scan_id}")
 
 
 def _parse_date_scan(valeur):

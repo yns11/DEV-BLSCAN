@@ -734,7 +734,12 @@ Le tableau de bord du pipeline, accessible en lecture à tous les rôles métier
   erreur ;
 - **taux d'automatisation** — la mesure qui décide si `BL_SCAN_AUTO_SANS_DESADV`
   mérite d'être activé ;
-- **« Dernier scan »**, en heures. **Au-delà de 8 h, une alerte s'affiche.**
+- **« Dernier scan »**, en heures. **Au-delà de 8 h, une alerte s'affiche** ;
+- **« 👁️ Voir le scan »** : sélectionner une ligne du journal pour afficher les
+  pages telles qu'elles sont arrivées du copieur (zoom, rotation) et
+  télécharger le PDF d'origine. Consultation seule : aucun verrou, aucune
+  modification. Indisponible une fois le PDF purgé (180 jours par défaut) —
+  les pages du BL, elles, restent dans la vue BL.
 
 > Ce dernier indicateur mérite l'attention : le mode de défaillance le plus
 > dangereux de cette architecture est le **pipeline muet**. Un secret expiré,

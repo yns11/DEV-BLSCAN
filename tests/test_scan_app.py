@@ -140,6 +140,8 @@ def test_supervision_du_pipeline():
     assert labels.get("BL créés automatiquement") == "12", labels
     captions = " ".join(c.value or "" for c in at.caption)
     assert "Taux d'automatisation" in captions
+    # Le journal est sélectionnable : une ligne choisie ouvre ses pages.
+    assert "Sélectionnez une ligne pour voir les pages du scan." in captions
     print("OK : supervision du pipeline")
 
 
