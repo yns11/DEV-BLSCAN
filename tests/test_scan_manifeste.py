@@ -218,3 +218,68 @@ def test_plus_aucune_notification_teams():
         texte = fichier.read_text()
         assert "BL_TEAMS" not in texte and "webhook" not in texte.lower(), fichier
         assert "powerplatform" not in texte and "sig=" not in texte, fichier
+
+
+def test_tout_symbole_de_bl_core_utilise_existe_pour_de_vrai():
+    """Garde-fou né d'un incident : en retirant une fonctionnalité, des
+    fonctions voisines de `repository` avaient disparu (`quai_pla`…). Les tests
+    d'écran ne l'ont pas vu, car ils remplacent `repository` par des doublures.
+
+    Ici, aucun bouchon : on relève par analyse du code chaque `module.nom`
+    utilisé par l'application, les jobs et `bl_core` lui-même, puis on vérifie
+    dans un sous-processus vierge que le VRAI module possède ce nom."""
+    import ast
+    import json
+    import subprocess
+
+    modules = sorted(f.stem for f in (ROOT / "shared" / "bl_core").glob("*.py")
+                     if f.stem != "__init__")
+    sources = [ROOT / "src/app_administration/app.py",
+               *sorted((ROOT / "jobs").glob("*.py")),
+               *sorted((ROOT / "shared" / "bl_core").glob("*.py"))]
+    utilises: dict[str, set] = {}
+    for fichier in sources:
+        arbre = ast.parse(fichier.read_text())
+        lies = set()
+        for noeud in ast.walk(arbre):
+            if isinstance(noeud, ast.ImportFrom) and (
+                    noeud.module == "bl_core"
+                    or (noeud.level == 1 and noeud.module is None)):
+                lies.update(a.asname or a.name for a in noeud.names
+                            if a.name in modules)
+        # Un nom réaffecté localement (variable homonyme) n'est plus le module.
+        for noeud in ast.walk(arbre):
+            if isinstance(noeud, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+                cibles = noeud.targets if isinstance(noeud, ast.Assign) else [noeud.target]
+                for cible in cibles:
+                    if isinstance(cible, ast.Name):
+                        lies.discard(cible.id)
+        for noeud in ast.walk(arbre):
+            if (isinstance(noeud, ast.Attribute) and isinstance(noeud.value, ast.Name)
+                    and noeud.value.id in lies):
+                utilises.setdefault(noeud.value.id, set()).add(
+                    (noeud.attr, fichier.relative_to(ROOT).as_posix()))
+    assert "repository" in utilises and len(utilises["repository"]) > 50
+
+    demande = {m: sorted({nom for nom, _ in noms}) for m, noms in utilises.items()}
+    code = (
+        "import importlib, json, sys\n"
+        f"sys.path.insert(0, {str(ROOT / 'shared')!r})\n"
+        f"demande = json.loads({json.dumps(demande)!r})\n"
+        "manquants = {}\n"
+        "for module, noms in demande.items():\n"
+        "    reel = importlib.import_module('bl_core.' + module)\n"
+        "    absents = [n for n in noms if not hasattr(reel, n)]\n"
+        "    if absents:\n"
+        "        manquants[module] = absents\n"
+        "print(json.dumps(manquants))\n")
+    resultat = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=120,
+        env={"PATH": "/usr/bin:/bin", "HOME": "/tmp", "BL_ENVIRONMENT": "local",
+             "BL_PG_SCHEMA": "bl_scan", "PGHOST": "localhost", "PGUSER": "test",
+             "PGDATABASE": "test"})
+    assert resultat.returncode == 0, resultat.stderr[-2000:]
+    manquants = json.loads(resultat.stdout.strip().splitlines()[-1])
+    detail = {m: [(n, sorted(f for nom, f in utilises[m] if nom == n)) for n in noms]
+              for m, noms in manquants.items()}
+    assert not manquants, f"Symboles utilisés mais absents de bl_core : {detail}"

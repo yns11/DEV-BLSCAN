@@ -185,6 +185,78 @@ def lister_gestionnaires() -> list[str]:
     return df["code_gestionnaire"].tolist() if df is not None else []
 
 
+@cache_lecture(ttl=300)
+def fournisseur_pour_bl(numero_bl: str, sens: str) -> Optional[str]:
+    """Tiers annoncé par l'avis d'expédition (DESADV) du sens donné pour ce
+    numéro de BL — None si absent (l'utilisateur choisira manuellement)."""
+    s = get_settings()
+    df = _run(
+        f"SELECT nom_fournisseur FROM {s.pg_schema}.base_desadv "
+        "WHERE upper(numero_bl) = upper(%(num)s) AND sens = %(sens)s "
+        "AND actif = true LIMIT 1",
+        params={"num": numero_bl, "sens": sens},
+        fetch=True,
+    )
+    if df is None or df.empty:
+        return None
+    return df["nom_fournisseur"].iloc[0]
+
+
+@cache_lecture(ttl=300)
+def quai_pla(tiers: str) -> Optional[str]:
+    """Quai défini dans le protocole logistique (PLA) du tiers, ou None.
+    L'app Création l'utilise pour pré-remplir le champ Quai (défaut B15)."""
+    if not tiers:
+        return None
+    s = get_settings()
+    df = _run(f"SELECT code_quai FROM {s.pg_schema}.pla WHERE nom_fournisseur = %(t)s",
+              params={"t": tiers}, fetch=True)
+    if df is None or df.empty:
+        return None
+    return df["code_quai"].iloc[0]
+
+
+def roles_utilisateur(utilisateur: str) -> list[str]:
+    """Rôles RBAC de l'utilisateur (email, insensible à la casse). Liste vide
+    si aucun rôle. Les erreurs sont propagées afin que la couche RBAC ferme
+    l'accès par sécurité.
+
+    **Volontairement NON mise en cache.** Chaque application tourne dans son
+    propre processus, avec son propre cache : un cache ici rendait un retrait
+    de droit invisible de l'app Création tant que l'entrée n'expirait pas,
+    alors que l'app Administration, qui vide le sien après modification, le
+    voyait immédiatement. Une décision d'autorisation ne doit jamais être
+    servie depuis un état périmé. Le coût est d'une lecture indexée sur une
+    table minuscule, une fois par rendu."""
+    s = get_settings()
+    df = _run(
+        f"SELECT role FROM {s.pg_schema}.roles_utilisateurs "
+        "WHERE lower(utilisateur) = lower(%(u)s) "
+        "AND (expire_le IS NULL OR expire_le > now())",
+        params={"u": utilisateur or ""}, fetch=True)
+    return df["role"].tolist() if df is not None else []
+
+
+@cache_lecture(ttl=300)
+def bls_desadv_pour_tiers(tiers: str, sens: str, limite: int = 200) -> list[str]:
+    """Numéros de BL annoncés (DESADV) pour un tiers donné dans un sens
+    (ACHAT/VENTE). Sert de contexte au rapprochement IA du numéro de BL
+    (préfixe/suffixe). Correspondance exacte sur le nom du tiers."""
+    if not tiers:
+        return []
+    s = get_settings()
+    df = _run(
+        f"SELECT numero_bl FROM {s.pg_schema}.base_desadv "
+        "WHERE nom_fournisseur = %(t)s AND sens = %(sens)s AND actif = true "
+        "ORDER BY integrationdate DESC NULLS LAST, numero_bl LIMIT %(lim)s",
+        params={"t": tiers, "sens": sens, "lim": limite},
+        fetch=True,
+    )
+    return df["numero_bl"].tolist() if df is not None and not df.empty else []
+
+
+def vider_caches_referentiels() -> None:
+    """À appeler après un CRUD sur un référentiel (app Administration)."""
     lister_tiers.clear()
     lister_tous_tiers.clear()
     lister_adresses.clear()
