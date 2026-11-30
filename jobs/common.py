@@ -69,20 +69,50 @@ def job_dbutils():
     return DBUtils(SparkSession.builder.getOrCreate())
 
 
+FICHIER_LOCAL = Path(__file__).resolve().parent / "parametres_locaux.json"
+
+
+def parametres_locaux() -> dict:
+    """Valeurs propres à CET espace de travail, lues dans
+    `jobs/parametres_locaux.json`.
+
+    Ce fichier n'est pas versionné (il figure dans `.gitignore`) : il n'est
+    donc jamais écrasé ni mis en conflit par un « pull ». C'est l'endroit où
+    poser, une fois, ce qui ne dépend que de l'environnement — hôte Lakebase,
+    identifiants de la boîte de scan — au lieu de modifier le code des jobs.
+    Absent ou illisible : dictionnaire vide."""
+    try:
+        contenu = json.loads(FICHIER_LOCAL.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}
+    except Exception as exc:
+        logger.warning("%s illisible, ignoré : %s", FICHIER_LOCAL.name, exc)
+        return {}
+    if not isinstance(contenu, dict):
+        logger.warning("%s doit contenir un objet JSON ; ignoré.", FICHIER_LOCAL.name)
+        return {}
+    return {str(cle): str(valeur).strip() for cle, valeur in contenu.items()
+            if valeur is not None and not str(cle).startswith("_")}
+
+
 def lire_parametres(dbutils, specs) -> dict:
     """Déclare et lit des *job parameters* Databricks (widgets).
 
-    ``specs`` : liste de tuples ``(nom, valeur_par_defaut)``. Chaque widget est
-    déclaré (idempotent) puis lu ; la valeur saisie dans les Parameters du job
-    remplace la valeur par défaut. Renvoie ``{nom: valeur}`` (chaînes nettoyées).
+    ``specs`` : liste de tuples ``(nom, valeur_par_defaut)``. Le défaut d'un
+    paramètre est d'abord cherché dans `parametres_locaux.json`, puis dans le
+    code. La valeur saisie dans les Parameters du job remplace ce défaut ; si
+    elle est vide alors que le fichier local en fournit une, c'est celle du
+    fichier qui s'applique. Renvoie ``{nom: valeur}`` (chaînes nettoyées).
     """
+    locaux = parametres_locaux()
     valeurs = {}
     for nom, defaut in specs:
+        defaut = locaux.get(nom, defaut)
         try:
             dbutils.widgets.text(nom, defaut)
         except Exception:                  # widget déjà déclaré : sans effet
             pass
-        valeurs[nom] = (dbutils.widgets.get(nom) or "").strip()
+        valeurs[nom] = (dbutils.widgets.get(nom) or "").strip() or locaux.get(nom, "")
     return valeurs
 
 
@@ -182,12 +212,13 @@ def json_metrics(**values) -> str:
 SYMBOLES_REQUIS = {
     "decision": ("decider", "sens_du_destinataire", "plage_horaire_de"),
     "extraction": ("Referentiel", "extraire_infos_bl", "CHAMPS_ATTENDUS",
-                   "rapprocher_tiers", "statut_est_nok", "endpoint_configure",
+                   "rapprocher_tiers", "endpoint_configure",
                    "ficher_page"),
     "graph_mail": ("BoiteMail", "ErreurGraph"),
-    "rapports": ("generer_rapport",),
+    "parametres": ("appliquer", "amorcer_depuis_environnement"),
+    "pipeline": ("relever_boite", "analyser_la_file", "traiter_un_scan"),
     "repository": ("enregistrer_scan", "prendre_scans_a_analyser",
-                   "cloturer_scan", "creer_bl_depuis_scan", "libelle_statut",
+                   "cloturer_scan", "creer_bl_depuis_scan",
                    "creer_segments", "enregistrer_decoupage",
                    "verifier_schema_multi_bl"),
     "scan_pdf": ("rasteriser", "compter_pages", "extraire_pages", "est_blanche"),
@@ -230,7 +261,7 @@ def verifier_bl_core(*modules: str) -> None:
             "La copie de bl_core de ce dossier est incomplète ou obsolète — "
             "des symboles attendus sont absents :\n  - "
             + "\n  - ".join(manquants)
-            + "\nRedéployez le dossier bl_core/ ENTIER (les 17 fichiers de "
+            + "\nRedéployez le dossier bl_core/ ENTIER (tous les fichiers de "
               "shared/bl_core/), et non quelques fichiers isolés : mélanger "
               "deux versions produit des erreurs très éloignées de leur cause."
         )

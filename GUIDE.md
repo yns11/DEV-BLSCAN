@@ -45,12 +45,11 @@ n'existe plus — c'est le pipeline qui crée les BL.
 │ serving (Claude)     │◀─────┤   App ADMINISTRATION DES BL │
 └──────────────────────┘      │  • Scans à valider          │
                               │  • Scans reçus (pilotage)   │
-                              │  • BL, DESADV, rapports…    │
+                              │  • BL, avis, gestion…       │
                               └──────────┬──────────────────┘
                                          ▲ jobs quotidiens
                               ┌──────────┴──────────────────┐
                               │ sync_referentiels_erp       │
-                              │ rapports_activite           │
                               │ maintenance                 │
                               └─────────────────────────────┘
 ```
@@ -60,9 +59,9 @@ n'existe plus — c'est le pipeline qui crée les BL.
 | **Copieur** | Scanne le BL (1 à 25 pages) et l'envoie en PDF à l'alias correspondant au sens du flux. |
 | **Job `ingestion_scans`** | Relève la boîte via Graph, contrôle (expéditeur, alias, `%PDF-`, taille, pages) et dépose dans `scans_recus`. **Aucune analyse.** |
 | **Job `traitement_scans`** | Rasterise, appelle le modèle sur **toutes les pages ensemble**, applique la règle de décision : création automatique **ou** mise en validation. |
-| **App Administration** | Validation contrôlée des scans douteux, pilotage du pipeline, tableau de bord, rapports PDF, vues BL/DESADV/Rapprochement, référentiels, rôles. |
-| **Lakebase** | File de scans (PDF en BYTEA), BL, pages, audit, rapports — schéma `bl_scan`. |
-| **Model serving** | Modèle vision : lecture des scans **et** analyse rédigée des rapports. |
+| **App Administration** | Validation contrôlée des scans douteux, découpage des lots, suivi et **lancement à la demande** du pipeline, vues BL / avis d'expédition / rapprochement, et une vue Gestion à onglets (référentiels, rôles, **paramètres**). |
+| **Lakebase** | File de scans (PDF en BYTEA), BL, pages, audit, réglages — schéma `bl_scan`. |
+| **Model serving** | Modèle vision : lecture des scans (par les jobs et par l'application). |
 
 ## Ce qui change par rapport à la solution d'origine (`bl_demat`)
 
@@ -104,16 +103,20 @@ branche `production`, puis exécuter **dans l'ordre** :
 ```
 sql/migrations/V001__baseline_scan.sql
 sql/migrations/V002__scans_multi_bl.sql
+sql/migrations/V003__parametres.sql
 ```
 
 `V001` est la baseline consolidée du schéma. `V002` ajoute à la file de scans
-ce qu'il faut pour les **lots de plusieurs bordereaux** (§3.6). Les deux sont
-**idempotentes** : ré-exécutables sans risque.
+ce qu'il faut pour les **lots de plusieurs bordereaux** (§3.6). `V003` crée la
+table des **réglages** modifiables depuis l'application (§4.4) et lui donne
+les mêmes droits que la file de scans. Toutes sont **idempotentes** :
+ré-exécutables sans risque.
 
-> **Installation déjà en service :** exécuter seulement `V002`, **avant** de
-> déployer le nouveau code. Sans elle, le job `traitement_scans` s'arrête au
-> démarrage avec un message qui la réclame, et les vues de scans de
-> l'application affichent une erreur de lecture.
+> **Installation déjà en service :** exécuter seulement les migrations qui
+> manquent, **avant** de déployer le nouveau code. Sans `V002`, le job
+> `traitement_scans` s'arrête au démarrage avec un message qui la réclame.
+> Sans `V003`, tout fonctionne sur les valeurs par défaut, mais l'onglet
+> Paramètres ne peut rien enregistrer et le signale.
 
 Elle crée le schéma `bl_scan` et, en plus des tables métier habituelles :
 
@@ -165,9 +168,15 @@ Onglet **Edit ▸ Resources ▸ + Add resource** :
 > Les variables `PGHOST`, `PGDATABASE`, `PGUSER`… sont alors injectées
 > automatiquement : **ne pas** les écrire dans `app.yaml`.
 
-L'endpoint de model serving est nécessaire **à l'app aussi** : l'écran de
-validation propose « 🔄 Relancer l'analyse IA », et les rapports d'activité
-comportent une analyse rédigée.
+L'endpoint de model serving est nécessaire **à l'app aussi** : elle peut
+relancer la lecture d'un bordereau ou d'un lot, et lancer l'analyse de la file
+à la demande.
+
+Pour que l'application puisse aussi **relever la boîte de scan** à la demande,
+ajouter une troisième ressource : **Secret** — scope `bldemat_scan`, clé
+`graph_client_secret`, permission **Can read**. Elle donne au service principal
+de l'app le droit de lire ce secret ; sans elle, le bouton « Relever la boîte »
+l'explique et le reste de l'application fonctionne.
 
 ## Étape 5 — Déployer le code
 
@@ -225,9 +234,9 @@ saisi à la main, qui doit posséder un rôle Postgres et des droits.
      bl_scan.quais, bl_scan.adresses, bl_scan.sites_logistiques,
      bl_scan.portefeuilles, bl_scan.gestionnaires TO "<RUN_AS>";
 
-   -- Sync ERP, rapports, maintenance.
+   -- Sync ERP, maintenance.
    GRANT SELECT, INSERT, UPDATE ON bl_scan.base_tiers, bl_scan.base_desadv,
-     bl_scan.job_executions, bl_scan.rapports_activite TO "<RUN_AS>";
+     bl_scan.job_executions TO "<RUN_AS>";
 
    GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA bl_scan TO "<RUN_AS>";
    ```
@@ -291,11 +300,38 @@ Lakeflow Jobs ▸ *Create job* ▸ tâche **Notebook** (source *Workspace*) sur
 | `…/DEV-BLSCAN/jobs/ingestion_scans` | **`*/10 * * * *`** (toutes les 10 min) | Relève la boîte de scan → `scans_recus` |
 | `…/DEV-BLSCAN/jobs/traitement_scans` | **`5-59/10 * * * *`** (décalé de 5 min) | Analyse IA + décision + création |
 | `…/DEV-BLSCAN/jobs/sync_referentiels_erp` | quotidien 05h30 | Tiers et DESADV depuis l'ERP |
-| `…/DEV-BLSCAN/jobs/rapports_activite` | quotidien 03h30 | Rapports PDF échus |
 | `…/DEV-BLSCAN/jobs/maintenance` | quotidien 04h00 | Verrous, analyses interrompues, purge PDF |
 
 Les paramètres ci-dessous se saisissent en **Key / Value** dans les
 *Parameters* du job ; le notebook les lit par `dbutils.widgets`.
+
+**D'où vient la valeur d'un réglage ?** Toujours dans cet ordre :
+
+1. la valeur réglée dans l'application, **Gestion ▸ Paramètres** (table
+   `parametres`) — elle s'applique aux jobs **et** à l'application ;
+2. à défaut, le paramètre du job ;
+3. à défaut, `jobs/parametres_locaux.json`, puis la valeur par défaut du code.
+
+**Valeurs propres à votre espace de travail.** Plutôt que de modifier le code
+d'un job pour y inscrire l'hôte Lakebase ou la boîte de scan — modification
+que le « pull » suivant mettrait en conflit — créez **une fois**, à côté des
+jobs, le fichier `jobs/parametres_locaux.json` (modèle :
+`jobs/parametres_locaux.exemple.json`) :
+
+```json
+{
+  "pg_host": "ep-xxxxxxxx.database.eu-west-1.cloud.databricks.com",
+  "graph_tenant_id": "…",
+  "graph_client_id": "…",
+  "boite_scan": "scans-bl@…"
+}
+```
+
+Ce fichier figure dans `.gitignore` : il n'est jamais versionné, jamais écrasé,
+jamais en conflit. Les notebooks lancés à la main y trouvent aussi leurs
+valeurs. À sa première exécution, `ingestion_scans` transmet la boîte à
+l'application (onglet Paramètres ▸ Connexion à la boîte de scan) : rien n'est
+à ressaisir pour relever la boîte depuis l'application.
 
 Avec 15 scans/jour en moyenne et une tolérance de 20 à 30 minutes, ce rythme
 laisse une très large marge : un scan est traité en **15 minutes au pire**
@@ -347,8 +383,7 @@ laisse une très large marge : un scan est traité en **15 minutes au pire**
 | `scan_verrou_heures` | `4` — libère les prises en charge oubliées |
 | `retention_pdf_jours` | `180` — purge du PDF source des scans terminés |
 
-Les autres jobs sont inchangés par rapport à la solution d'origine :
-détails dans [`jobs/README.md`](jobs/README.md).
+Détails dans [`jobs/README.md`](jobs/README.md).
 
 ### Dépendances
 
@@ -366,6 +401,7 @@ n'utilise que `urllib` de la bibliothèque standard (pas de `msal`, pas de
 | `BL_ENVIRONMENT` | `local`, `dev`, `rec`, `pre-prod` ou `prod` |
 | `BL_RBAC_MODE` | `strict` |
 | `BL_BOOTSTRAP_ADMINS` | votre e-mail (secours au premier démarrage) |
+| `BL_PIPELINE_OPERATEURS` | e-mails autorisés à lancer le pipeline depuis l'application, en plus des ADMIN_METIER |
 | `BL_PG_SCHEMA` | `bl_scan` |
 | `BL_LLM_ENDPOINT` | nom de l'endpoint, ou vide pour désactiver l'IA |
 | `BL_SCAN_MAX_PAGES` | `25` |
@@ -436,7 +472,8 @@ databricks jobs run-now <ID_DU_JOB_traitement_scans>               # essai
 Les jobs n'ont pas à être redéployés : ils lisent le dépôt à chaque exécution.
 Si une version apporte une migration SQL (`sql/migrations/V00x`), l'exécuter
 dans l'éditeur SQL Lakebase **avant** ces commandes ; les notes de version le
-signalent.
+signalent. Pour cette version : **`V003__parametres.sql`** (table des réglages ;
+elle reprend d'elle-même les droits accordés sur `scans_recus`).
 
 **Mise en place, une seule fois.** Elle garantit qu'aucun fichier du dépôt
 n'est modifié sur place, donc qu'aucun « git pull » n'entre en conflit.
@@ -448,8 +485,10 @@ n'est modifié sur place, donc qu'aucun « git pull » n'entre en conflit.
 2. **Faire pointer les jobs sur le dépôt** (étapes 7 et 8) : dans chaque
    tâche, type **Notebook**, chemin = `$SRC/jobs/<nom>` (sans `.py`).
 3. **Ne rien laisser de modifié dans le dossier Git** : pas de notebook
-   converti à la main, pas de copie `jobs/bl_core/`. La fenêtre Git du dossier
-   doit afficher « 0 changed files » ; sinon, *Discard changes*.
+   converti à la main, pas de copie `jobs/bl_core/`, pas de valeur écrite dans
+   le code d'un job. La fenêtre Git du dossier doit afficher « 0 changed
+   files » ; sinon, *Discard changes*. Ce qui est propre à votre espace de
+   travail va dans `jobs/parametres_locaux.json` (voir étape 8).
 
 ---
 
@@ -568,14 +607,13 @@ Un BL créé par le pipeline a **tous** ses champs, sans intervention :
 | `date_reception` | date lue sur le BL ; à défaut, **date d'arrivée du mail** |
 | `plage_horaire` | **heure d'arrivée du mail** — le réceptionniste scanne au moment de la réception, c'est un bien meilleur estimateur qu'une valeur par défaut |
 | `quai_reception` | **PLA du tiers** (Gestion ▸ PLA), sinon quai par défaut |
-| `statut_bl` | `0` (EDI NOK) si le modèle a lu une mention d'anomalie, `1` sinon |
 | `comment_bl` | commentaire lu sur le BL |
 | `origine` | `SCAN_AUTO` |
 | `saisie_par` | `pipeline:scan` |
 | pages | images rasterisées du PDF, une par page |
 
-L'acteur `pipeline:scan` distingue sans ambiguïté, dans l'audit et dans les
-rapports, ce qui vient du pipeline de ce qui vient d'un humain.
+L'acteur `pipeline:scan` distingue sans ambiguïté, dans l'historique, ce qui
+vient du pipeline de ce qui vient d'un humain.
 
 ## 3.5 Cycle de vie d'un scan
 
@@ -720,28 +758,56 @@ panneau repliable affiche les pages en grand, avec zoom et rotation.
 suivant du pipeline (10 minutes environ) : création automatique si l'ERP le
 confirme, validation sinon.
 
-**Revoir un découpage.** Depuis un bordereau issu d'un lot, « Revoir le
-découpage du lot » supprime les groupes et rouvre le lot. C'est possible
-**tant qu'aucun BL n'a été créé à partir du lot** ; ensuite, le découpage est
-figé (déplacer une page d'un BL déjà créé vers un autre n'est pas proposé :
-corriger alors les BL concernés depuis leur fiche).
+**Revoir un découpage.** « Revoir le découpage du lot » — depuis un bordereau
+issu du lot, ou depuis la ligne du lot dans Suivi des scans — supprime les
+groupes et rouvre le lot.
 
-## 4.2 Pipeline ▸ Scans reçus
+*Si des BL ont déjà été créés à partir du lot*, une confirmation les liste :
+ils seront **supprimés définitivement**, puis recréés à partir du nouveau
+découpage (une suppression « logique » laisserait leur numéro réservé). Les
+pages ne sont pas perdues : elles restent dans le scan d'origine. Deux
+garde-fous : un BL **modifié à la main** depuis sa création n'est jamais
+supprimé d'office (le supprimer d'abord depuis la vue BL si c'est voulu), ni un
+BL auquel des pages d'un autre scan ont été ajoutées. La suppression est tracée
+dans l'historique (`SUPPRESSION_DEFINITIVE`).
 
-Le tableau de bord du pipeline, accessible en lecture à tous les rôles métier :
+**Relancer la lecture automatique.** Sur l'écran de découpage, « 🔄 Relancer la
+lecture automatique du lot » fait relire chaque page par le modèle et propose
+un nouveau découpage — utile quand la première proposition est manifestement
+fausse. Sur un bordereau seul, « 🔄 Relancer la lecture automatique » relit ses
+champs.
 
-- **KPI** : scans reçus, créés automatiquement, à valider, validés, rejetés, en
-  erreur ;
-- **taux d'automatisation** — la mesure qui décide si `BL_SCAN_AUTO_SANS_DESADV`
-  mérite d'être activé ;
+**Un morceau appartient à un BL déjà créé.** Quand le numéro saisi existe
+déjà — cas d'un bordereau coupé en deux dont la première moitié a donné un
+BL — l'écran propose **« ➕ Ajouter ces pages au BL »** : les pages rejoignent
+le BL existant, à la suite, et le scan est clos (`AJOUT_PAGES` dans
+l'historique).
+
+## 4.2 Pipeline ▸ Suivi des scans
+
+Tout ce qui est arrivé du copieur et ce que chaque scan est devenu, accessible
+en lecture à tous les rôles métier :
+
+- **indicateurs** : scans reçus, BL créés automatiquement, à valider, en
+  erreur, et **taux d'automatisation** — la mesure qui décide si la création
+  sans avis d'expédition mérite d'être activée ;
 - **« Dernier scan »**, en heures. **Au-delà de 8 h, une alerte s'affiche** ;
-- **« 👁️ Voir le scan »** : sélectionner une ligne du journal pour afficher les
-  pages telles qu'elles sont arrivées du copieur (zoom, rotation) et
-  télécharger le PDF d'origine. Consultation seule : aucun verrou, aucune
-  modification. Indisponible une fois le PDF purgé (180 jours par défaut) —
-  les pages du BL, elles, restent dans la vue BL.
+- chaque ligne dit **où en est le scan**, en clair (« En attente d'analyse »,
+  « À valider », « BL créé automatiquement »…) ;
+- sur une ligne sélectionnée : **« 👁️ Voir le scan »** (pages telles qu'elles
+  sont arrivées, PDF d'origine), **« ➡️ Aller le traiter »** s'il attend une
+  validation, **« ✂️ Revoir le découpage »** pour un lot découpé,
+  **« 🔁 Remettre dans la file »** pour un scan en erreur ou écarté.
 
-> Ce dernier indicateur mérite l'attention : le mode de défaillance le plus
+**Lancer le pipeline maintenant.** Les administrateurs métier — et les
+personnes citées dans `BL_PIPELINE_OPERATEURS` — disposent de deux boutons :
+**« 📬 Relever la boîte de scan »** et **« 🤖 Analyser les scans en
+attente »**. Ils exécutent exactement ce que font les jobs planifiés
+(`bl_core.pipeline`), avec les mêmes réglages, sans attendre leur prochain
+passage. Un bilan s'affiche à la fin. Le bouton « Analyser maintenant » est
+aussi proposé en tête de « Scans à valider » dès que des scans attendent.
+
+> « Dernier scan » mérite l'attention : le mode de défaillance le plus
 > dangereux de cette architecture est le **pipeline muet**. Un secret expiré,
 > une règle de boîte mal placée, un copieur reconfiguré — et plus rien
 > n'arrive, sans aucune erreur nulle part. Personne ne s'en aperçoit tant qu'un
@@ -749,7 +815,7 @@ Le tableau de bord du pipeline, accessible en lecture à tous les rôles métier
 
 ## 4.3 Dépôt manuel d'un PDF
 
-Bouton **« 📎 Déposer un scan »** dans la vue Scans reçus. Le repli quand la
+Bouton **« 📄 Déposer un PDF à la main »** dans la vue Suivi des scans. Le repli quand la
 chaîne mail est indisponible — copieur en panne, boîte saturée, secret expiré —
 ou pour un BL arrivé par un autre canal (mail direct d'un fournisseur, PDF
 retrouvé).
@@ -759,17 +825,38 @@ même analyse, même règle de décision, même traçabilité. La clé d'idempot
 est le **`sha256` du contenu** : déposer deux fois le même fichier ne crée
 qu'un scan.
 
-## 4.4 Les autres vues
+## 4.4 Gestion et paramètres
 
-Inchangées par rapport à la solution d'origine : tableau de bord, rapports
-d'activité PDF (journalier, hebdo, mensuel, trimestriel, annuel), vues BL achat
-et vente, DESADV, rapprochement BL/DESADV, référentiels, audit, qualité de
-l'extraction, gestion des rôles, gestionnaires, portefeuilles, PLA.
+Une seule vue, à onglets : Fournisseurs, Clients, Gestionnaires, Portefeuilles,
+Quais, Adresses, Sites logistiques, PLA, Rôles, Qualité IA et **Paramètres**.
+Réservée aux administrateurs métier.
 
-La solution **n'envoie aucune notification Teams** : la fonctionnalité a été
-retirée (plus de carte publiée, plus de vue « Notifications », plus de flux
-Power Automate à maintenir). Le suivi se fait dans l'application : **Scans à
-valider**, **Scans reçus** et les rapports d'activité.
+L'onglet **Paramètres** règle, pour l'application **et** pour les jobs :
+
+| Réglage | Effet |
+|---|---|
+| **Début du rapprochement — achat / vente** | Seuls les avis d'expédition intégrés à partir de cette date sont pris en compte : vues Avis d'expédition et Rapprochement, indicateur « DESADV » des BL, **et création automatique des BL**. Vide : tous les avis. Un avis sans aucune date (saisi à la main) est toujours conservé. |
+| Découper les scans de plusieurs bordereaux | Désactivé : un scan est toujours un seul BL. |
+| Découpage automatique quand il n'y a aucun doute | Désactivé : tout découpage est confirmé par un gestionnaire. |
+| Pages maximum d'un bordereau / d'un scan | 25 / 60 par défaut. |
+| Créer le BL sans avis d'expédition si le code tiers est reconnu | À n'activer qu'après avoir mesuré la précision (onglet Qualité IA). |
+| Adresses autorisées à envoyer des scans | Liste blanche des copieurs ; vide = tout expéditeur. |
+| Scans analysés / messages relevés par passage, finesse de lecture (dpi) | Réglages de débit et de qualité. |
+| Connexion à la boîte de scan *(technique, repliée)* | Renseignée par le job d'ingestion à sa première exécution. |
+
+Une valeur réglée ici **prime sur le paramètre du job** ; la remettre à sa
+valeur par défaut retire le réglage. Nécessite la migration `V003`.
+
+## 4.5 Ce qui a été retiré
+
+Le **tableau de bord**, les **rapports d'activité** (et leur job), les
+**notifications Teams** et l'**état EDI OK / NOK** des BL et des avis
+d'expédition ne font plus partie de la solution. Les colonnes et tables
+correspondantes restent en base, inutilisées : aucune migration destructive.
+
+**Les filtres sont persistants** : chaque vue retrouve ses derniers filtres en
+changeant de vue, en rechargeant la page ou en se reconnectant (ils sont
+mémorisés par utilisateur).
 
 **Une différence importante** : les vues BL ne contiennent **que des BL déjà
 traités** — créés automatiquement ou validés. Il n'y a plus de saisie manuelle
@@ -781,10 +868,10 @@ de BL, donc plus de brouillon en cours de saisie.
 
 | Rôle | Droits |
 |---|---|
-| **APPROS** | **Scans à valider (achat)** en modification ; BL réception (modification) ; DESADV achat, Rapprochement achat, Scans reçus, Rapports d'activité (lecture) |
-| **ADV** | **Scans à valider (vente)** en modification ; BL expédition (modification) ; DESADV vente, Rapprochement vente, Scans reçus, Rapports (lecture) |
-| **FINANCE** | BL, rapprochements, Scans reçus et rapports (lecture) |
-| **ADMIN_METIER** | Toutes les vues, y compris le module Gestion et le dépôt manuel |
+| **APPROS** | **Scans à valider (achat)** en modification ; BL réception (modification) ; DESADV achat, Rapprochement achat, Suivi des scans (lecture) |
+| **ADV** | **Scans à valider (vente)** en modification ; BL expédition (modification) ; DESADV vente, Rapprochement vente, Suivi des scans (lecture) |
+| **FINANCE** | BL, rapprochements et Suivi des scans (lecture) |
+| **ADMIN_METIER** | Toutes les vues, y compris Gestion et paramètres, le dépôt manuel et le **lancement du pipeline** |
 
 - Les vues sans droit sont **masquées** ; en lecture seule, les actions
   d'écriture disparaissent.
@@ -809,7 +896,7 @@ de BL, donc plus de brouillon en cours de saisie.
 | Un scan est en `ERREUR` | Le log de `traitement_scans` porte l'exception. Causes fréquentes : endpoint de modèle indisponible, PDF corrompu, GRANT manquant. Corriger puis remettre le statut à `RECU` (`UPDATE bl_scan.scans_recus SET statut='RECU' WHERE id=…`). |
 | Un scan reste en `EN_ANALYSE` | Job tué en cours de route. La **maintenance** le repasse en `RECU` automatiquement. |
 | Job : « exécutez sql/migrations/V002__scans_multi_bl.sql » | La migration des lots n'a pas été jouée sur cette base. L'exécuter dans l'éditeur SQL Lakebase (idempotente), puis relancer. |
-| Un lot est mal découpé | S'il est encore `A_DECOUPER` : déplacer les coupes dans l'écran de découpage. S'il a été découpé automatiquement : ouvrir un de ses bordereaux à valider ▸ « Revoir le découpage du lot », possible tant qu'aucun BL n'en est sorti. |
+| Un lot est mal découpé | S'il est encore `A_DECOUPER` : déplacer les coupes dans l'écran de découpage. S'il a été découpé automatiquement : « Revoir le découpage » depuis la ligne du lot dans Suivi des scans, ou depuis un de ses bordereaux à valider ; si des BL en sont déjà sortis, leur suppression est demandée en confirmation. |
 | Trop de lots partent en confirmation | Lire le motif. « Début de document sans numéro lisible » revient souvent : tampon ou agrafe sur le numéro. « Page non analysée » : endpoint de modèle saturé. |
 | Un BL contient une page d'un autre | Découpage automatique fautif. Passer `multi_bl_auto` à `false` le temps de comprendre, et conserver le scan en exemple : c'est le cas à ajouter aux tests de `segmentation.py`. |
 | Une page écrite a disparu d'un BL | Elle a été prise pour une page blanche. Ne devrait pas arriver (une ligne manuscrite suffit à la garder) ; le PDF du lot la contient toujours pendant la durée de conservation. |
@@ -874,14 +961,15 @@ shared/bl_core/          code partagé (source de vérité)
   extraction.py          extraction IA d'un BL (toutes ses pages ensemble)
   llm.py                 appel mutualisé à l'endpoint de model serving
   rbac.py                matrice des droits
-  rapports.py            rapports d'activité : agrégats, analyse IA, rendu PDF
+  pipeline.py            relève de la boîte + analyse de la file (jobs ET app)
+  parametres.py          réglages enregistrés en base, appliqués à la configuration
   cache.py               mémoïsation (Streamlit dans l'app, lru_cache en job)
   pdf_bl.py, ui.py, validation.py, identity.py
 src/app_administration/  app + copie de bl_core + app.yaml + requirements.txt
-sql/migrations/          V001 (baseline consolidée), V002 (lots multi-BL)
+sql/migrations/          V001 (baseline), V002 (lots multi-BL), V003 (réglages)
 sql/simulation/          suppression du jeu de données de simulation
-jobs/                    ingestion, traitement, sync ERP, rapports,
-                         maintenance, simulation + README
+jobs/                    ingestion, traitement, sync ERP, maintenance,
+                         simulation + README + parametres_locaux.exemple.json
 GUIDE_MICROSOFT365.md    abonnement, boîte, Entra ID, Graph, copieur
 ```
 

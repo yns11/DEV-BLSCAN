@@ -25,14 +25,14 @@ from .config import get_settings
 logger = logging.getLogger("bl.extraction")
 
 # Réexports : l'appel au modèle et le décodage de sa réponse sont mutualisés
-# dans bl_core/llm.py (partagés avec les rapports d'activité).
+# dans bl_core/llm.py.
 endpoint_configure = llm.endpoint_configure
 
 # Champs que le modèle doit renvoyer (toujours des chaînes, vides si absents).
 # Le quai n'est PAS détecté par l'IA : il vient du protocole logistique (PLA)
 # du tiers, avec un quai par défaut sinon.
-CHAMPS_ATTENDUS = ["numero_bl", "code_tiers", "tiers", "adresse",
-                   "statut", "date", "commentaire"]
+CHAMPS_ATTENDUS = ["numero_bl", "code_tiers", "tiers", "adresse", "date",
+                   "commentaire"]
 
 # Nombre max de lignes de référentiel injectées dans le contexte (coût tokens).
 MAX_CONTEXTE = 400
@@ -96,10 +96,6 @@ def _prompt(tiers_libelle: str, contexte: Optional[dict] = None) -> str:
         f'- "tiers" : la raison sociale du {t} (texte imprimé) telle qu\'elle '
         "apparaît ;\n"
         f'- "adresse" : l\'adresse du site du {t} si elle figure, sinon "" ;\n'
-        '- "statut" : UNIQUEMENT si une mention MANUSCRITE l\'indique clairement, '
-        'renvoie "OK" (équivalent « EDI OK ») ou "NOK" (équivalent « EDI NOK ») ; '
-        "si rien n'est écrit à la main, renvoie \"\" (n'utilise JAMAIS une "
-        "mention imprimée) ;\n"
         '- "date" : UNIQUEMENT si une date de réception/livraison est écrite À LA '
         'MAIN, au format AAAA-MM-JJ ; ignore les dates imprimées ; sinon "" ;\n'
         '- "commentaire" : une autre mention manuscrite pertinente, sinon "".\n'
@@ -376,17 +372,4 @@ def rapprocher_bl(numero: Optional[str], bls: list) -> Optional[str]:
         bl = b.lower()
         if len(n) >= 4 and (n in bl or bl in n):
             return b
-    return None
-
-
-def statut_est_nok(statut: Optional[str]) -> Optional[bool]:
-    """Interprète le statut manuscrit détecté : True si NOK, False si OK,
-    None si non renseigné. « EDI NOK » ≡ « NOK », « EDI OK » ≡ « OK »."""
-    s = (statut or "").strip().upper().replace("EDI", "").strip()
-    if not s:
-        return None
-    if "NOK" in s:
-        return True
-    if "OK" in s:
-        return False
     return None

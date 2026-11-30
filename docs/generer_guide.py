@@ -207,7 +207,7 @@ histoire = [
 
     *libre([
         *titre("Valider un scan",
-               "Achat ▸ Scans à valider (achat) · Vente ▸ Scans à valider (vente)"),
+               "Achat ▸ Scans à valider · Vente ▸ Scans à valider"),
         etapes([
             "Sélectionner une ligne de la file, puis <b>« Prendre en charge »</b>. "
             "Le scan vous est réservé : un collègue ne peut pas le traiter en même "
@@ -218,12 +218,15 @@ histoire = [
             "Vérifier les champs à gauche en les comparant aux pages affichées à "
             "droite. Zoom et rotation sont disponibles sur l'image.",
             "Cliquer <b>« Créer le BL »</b>. Un numéro déjà existant est signalé "
-            "avant l'enregistrement : aucun doublon ne peut être créé.",
+            "avant l'enregistrement : aucun doublon ne peut être créé. Si ces "
+            "pages sont la suite d'un BL déjà créé, <b>« Ajouter ces pages au "
+            "BL »</b> les y rattache.",
         ]),
         Spacer(1, 2 * mm),
         tableau([
-            ("Relancer l'analyse IA", "Nouvelle lecture du scan, par exemple après "
-                                      "l'ajout d'un fournisseur au référentiel."),
+            ("Relancer la lecture", "Nouvelle lecture automatique, par exemple "
+                                    "après l'ajout d'un fournisseur au "
+                                    "référentiel."),
             ("Écarter", "Scan inutilisable (page blanche, mauvais document). "
                         "Le motif est obligatoire."),
             ("Rendre à la file", "Libérer le scan sans décision, pour qu'un "
@@ -249,8 +252,12 @@ histoire = [
                                        "circuit habituel (10 minutes environ). "
                                        "Une alerte doit être cochée pour être "
                                        "passée outre."),
-            ("Revoir le découpage du lot", "Depuis un bordereau issu d'un lot, "
-                                           "tant qu'aucun BL n'en a été créé."),
+            ("Relancer la lecture du lot", "Fait relire toutes les pages et "
+                                           "propose un nouveau découpage."),
+            ("Revoir le découpage du lot", "Rouvre un lot déjà découpé. Si des BL "
+                                           "en sont sortis, ils sont listés et "
+                                           "supprimés après votre confirmation, "
+                                           "puis recréés."),
         ], largeur_1=50 * mm),
     ]),
 
@@ -258,12 +265,12 @@ histoire = [
         *titre("Retrouver et consulter un BL",
                "Achat ▸ BL réception · Vente ▸ BL expédition"),
         *puces([
-            "Filtrer par période, fournisseur ou client, état, quai… Le choix "
+            "Filtrer par période, fournisseur ou client, gestionnaire… Le choix "
             "<b>« La période porte sur »</b> permet de chercher par date d'opération "
             "ou par <b>date de saisie</b> — utile pour retrouver un BL ancien "
             "enregistré récemment.",
-            "<b>« Enregistrer l'écran actuel »</b> mémorise vos filtres pour la "
-            "prochaine visite.",
+            "<b>Vos filtres sont conservés</b> : chaque vue les retrouve quand "
+            "vous y revenez, même après une reconnexion.",
             "Cliquer sur une ligne fait apparaître les actions :",
         ]),
         tableau([
@@ -271,7 +278,6 @@ histoire = [
             ("PDF", "Export du BL, prêt à transmettre."),
             ("Historique", "Toutes les modifications : quoi, par qui, quand."),
             ("Modifier", "Corriger un champ du BL."),
-            ("Passer à OK", "Lever une anomalie EDI."),
             ("Supprimer / Restaurer", "Une suppression est réversible ; le filtre "
                                       "« Supprimés inclus » les fait réapparaître."),
         ]),
@@ -280,22 +286,20 @@ histoire = [
     KeepTogether([
         *titre("Suivre l'activité"),
         tableau([
-            ("Tableau de bord", "Volumes, anomalies EDI, répartition par jour, "
-                                "plage horaire et quai, fournisseurs les plus "
-                                "concernés."),
-            ("Rapports d'activité", "PDF produits automatiquement — journaliers, "
-                                    "hebdomadaires, mensuels, trimestriels et "
-                                    "annuels — avec une analyse rédigée."),
+            ("Scans à valider", "Le nombre affiché dans le menu indique ce qui "
+                                "attend une décision."),
+            ("Suivi des scans", "Tout ce qui est arrivé du copieur et où en est "
+                                "chaque scan. « Voir le scan » affiche ses pages ; "
+                                "un scan en erreur peut être remis dans la file."),
             ("Rapprochement", "BL et avis d'expédition face à face : ce qui a été "
                               "annoncé sans être reçu, et l'inverse."),
-            ("Scans reçus", "Tout ce qui est arrivé du copieur et ce qu'il est "
-                            "devenu, avec le taux de création automatique. "
-                            "« Voir le scan » affiche les pages d'une ligne."),
+            ("Avis d'expédition", "Les livraisons et expéditions annoncées, "
+                                  "venues de l'ERP."),
         ], largeur_1=40 * mm),
         Spacer(1, 3 * mm),
         encadre(
             "<b>Alerte « aucun scan depuis plus de 8 h ».</b> Si elle apparaît "
-            "dans Scans reçus en pleine journée d'activité, la chaîne de "
+            "dans Suivi des scans en pleine journée d'activité, la chaîne de "
             "numérisation est probablement interrompue : prévenir "
             "l'administrateur de l'application.", AMBRE),
     ]),
@@ -307,8 +311,12 @@ histoire = [
             "(approvisionnement, ADV, finance, administration). Une vue absente "
             "de votre menu n'est pas une panne.",
             "<b>Copieur indisponible ?</b> Les administrateurs peuvent déposer un "
-            "PDF via <b>« Dépôt manuel »</b> dans Scans reçus : il suit exactement "
-            "le même traitement.",
+            "PDF à la main dans Suivi des scans : il suit exactement le même "
+            "traitement. Ils peuvent aussi y <b>lancer la relève et l'analyse</b> "
+            "sans attendre le passage automatique.",
+            "Les référentiels, les rôles et les <b>paramètres</b> (dates de "
+            "début de rapprochement, règles de découpage…) sont réunis dans "
+            "<b>Gestion et paramètres</b>, réservé aux administrateurs.",
             "Rien ne se perd : chaque BL conserve ses images et l'historique "
             "complet de ses modifications.",
         ]),

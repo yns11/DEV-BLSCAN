@@ -1,7 +1,7 @@
 """Mémoïsation des lectures de référentiel, indépendante de Streamlit.
 
 `repository` est utilisé par les deux applications **et** par les tâches
-Lakeflow (rapports d'activité). Dans une app, la mise en cache doit être celle
+Lakeflow. Dans une app, la mise en cache doit être celle
 de Streamlit — partagée entre les sessions et invalidable par `.clear()`. Dans
 un job, Streamlit n'est pas installé : le décorateur se replie alors sur
 `functools.lru_cache`, qui offre la même interface minimale (`.clear()`).

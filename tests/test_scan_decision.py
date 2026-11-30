@@ -87,7 +87,7 @@ def test_code_tiers_seul_ne_cree_rien_par_defaut():
                               tiers="MOLEX", date="2026-07-28"))
     assert verdict.automatique is False
     assert verdict.confiance == decision.CONFIANCE_CODE
-    assert "BL_SCAN_AUTO_SANS_DESADV" in verdict.motif
+    assert "Gestion ▸ Paramètres" in verdict.motif
 
 
 def test_code_tiers_cree_si_loption_activee():
@@ -216,18 +216,6 @@ def test_pla_en_erreur_retombe_sur_le_quai_par_defaut():
     assert verdict.champs["quai"] == "B15"
 
 
-def test_statut_edi_nok_detecte_a_la_main():
-    verdict = _decider(_infos(numero_bl="BL-1", statut="NOK"),
-                       desadv_pour_numero=lambda num: "S-000803 : MOLEX FRANCE")
-    assert verdict.champs["statut_bl"] == "0"      # 0 = EDI NOK
-
-
-def test_statut_ok_par_defaut():
-    verdict = _decider(_infos(numero_bl="BL-1"),
-                       desadv_pour_numero=lambda num: "S-000803 : MOLEX FRANCE")
-    assert verdict.champs["statut_bl"] == "1"
-
-
 def test_les_champs_sont_toujours_prepares_meme_en_validation():
     """L'écran de validation doit pouvoir pré-remplir même quand la décision
     est « à valider »."""
@@ -235,7 +223,7 @@ def test_les_champs_sont_toujours_prepares_meme_en_validation():
                               commentaire="Palette abîmée"))
     assert verdict.automatique is False
     for champ in ("numero", "fournisseur", "date_reception", "plage_horaire",
-                  "quai", "statut_bl", "commentaire"):
+                  "quai", "commentaire"):
         assert champ in verdict.champs, champ
     assert verdict.champs["commentaire"] == "Palette abîmée"
 

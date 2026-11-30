@@ -1,3 +1,7 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Valeurs propres à un espace de travail (hôte Lakebase, boîte de scan) :
+# posées une fois à côté des jobs, jamais versionnées.
+jobs/parametres_locaux.json

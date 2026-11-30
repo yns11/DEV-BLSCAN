@@ -18,11 +18,10 @@ import json
 import logging
 import uuid
 
-import altair as alt
 import pandas as pd
 import streamlit as st
-from bl_core import (extraction, pdf_bl, rapports, rbac, repository, scan_pdf,
-                     segmentation, ui)
+from bl_core import (extraction, parametres, pdf_bl, pipeline, rbac, repository,
+                     scan_pdf, segmentation, ui)
 from bl_core.config import get_settings
 from bl_core.identity import get_current_user
 
@@ -33,38 +32,59 @@ ui.injecter_style()
 logger = logging.getLogger("bl.administration")
 
 utilisateur = get_current_user()
+# Les réglages enregistrés dans l'application (Gestion ▸ Paramètres) priment
+# sur app.yaml : ils sont appliqués avant toute lecture de la configuration.
+parametres.appliquer()
 CTX_RBAC = rbac.contexte_rbac(utilisateur)
 SETTINGS = get_settings()
+# Lancer la relève ou l'analyse à la demande : administrateurs métier, et
+# opérateurs désignés par BL_PIPELINE_OPERATEURS.
+PEUT_LANCER_PIPELINE = (rbac.ROLE_ADMIN in CTX_RBAC["roles"]
+                        or utilisateur.strip().lower() in SETTINGS.pipeline_operateurs)
 TAILLE_PAGE = 50
 EFFACER = "__effacer__"          # sentinelle : « retirer la clé » (défaut du widget)
 
-# NB : `use_container_width` est remplacé partout par `width="stretch"` /
-# `width="content"` (déprécié après le 31/12/2025) — SAUF sur st.altair_chart,
-# qui n'accepte pas encore `width` en Streamlit 1.49.1. À basculer lors de la
-# montée de version qui l'ajoutera.
-VUE_DASHBOARD = "Tableau de bord"
-VUE_RAPPORTS = "Rapports d'activité"
+VUE_GESTION = "Gestion"
+# L'ordre suit le travail : ce qui attend une décision d'abord, la
+# consultation ensuite, l'administration à la fin.
 NAVIGATION = [
-    ("Général", [("📊", VUE_DASHBOARD), ("📄", VUE_RAPPORTS)]),
-    ("Achat", [("📥", "BL réception"), ("📡", "DESADV achat"),
-               ("⚖️", "Rapprochement achat"), ("🧾", "Scans à valider (achat)")]),
-    ("Vente", [("📤", "BL expédition"), ("📡", "DESADV vente"),
-               ("⚖️", "Rapprochement vente"), ("🧾", "Scans à valider (vente)")]),
-    ("Pipeline", [("📥", "Scans reçus")]),
-    ("Gestion", [("🏭", "Fournisseurs"), ("🤝", "Clients"), ("👤", "Gestionnaires"),
-                 ("💼", "Portefeuilles"), ("🚪", "Quais"), ("📍", "Adresses"),
-                 ("🏢", "Sites logistiques"), ("📋", "PLA"), ("🔐", "Rôles"),
-                 ("🤖", "Qualité IA")]),
+    ("Achat", [("🧾", "Scans à valider (achat)"), ("📥", "BL réception"),
+               ("📡", "DESADV achat"), ("⚖️", "Rapprochement achat")]),
+    ("Vente", [("🧾", "Scans à valider (vente)"), ("📤", "BL expédition"),
+               ("📡", "DESADV vente"), ("⚖️", "Rapprochement vente")]),
+    ("Pipeline", [("📬", "Scans reçus")]),
+    ("Administration", [("⚙️", VUE_GESTION)]),
 ]
 SECTION_DE_LA_VUE = {v: s for s, vues in NAVIGATION for _, v in vues}
 # Libellé affiché quand il diffère du nom interne (clés nav/RBAC/routage).
-LIBELLES_VUES = {"Rapprochement achat": "Rapprochement BL / DESADV",
-                 "Rapprochement vente": "Rapprochement BL / DESADV",
+LIBELLES_VUES = {"Rapprochement achat": "Rapprochement BL / avis",
+                 "Rapprochement vente": "Rapprochement BL / avis",
+                 "DESADV achat": "Avis d'expédition",
+                 "DESADV vente": "Avis d'expédition",
                  "Scans à valider (achat)": "Scans à valider",
-                 "Scans à valider (vente)": "Scans à valider"}
+                 "Scans à valider (vente)": "Scans à valider",
+                 "Scans reçus": "Suivi des scans",
+                 VUE_GESTION: "Gestion et paramètres"}
+# Ce que l'on fait dans chaque vue, en une phrase sous le titre.
+AIDE_VUES = {
+    "Scans à valider (achat)": "Les bordereaux que la lecture automatique n'a "
+                               "pas pu créer seule : vérifiez, corrigez, créez le BL.",
+    "Scans à valider (vente)": "Les bordereaux que la lecture automatique n'a "
+                               "pas pu créer seule : vérifiez, corrigez, créez le BL.",
+    "BL réception": "Tous les BL reçus : recherche, pages scannées, export PDF, historique.",
+    "BL expédition": "Tous les BL expédiés : recherche, pages scannées, export PDF, historique.",
+    "DESADV achat": "Les livraisons annoncées par les fournisseurs (venues de l'ERP).",
+    "DESADV vente": "Les expéditions annoncées aux clients (venues de l'ERP).",
+    "Rapprochement achat": "Ce qui a été reçu sans être annoncé, et annoncé sans être reçu.",
+    "Rapprochement vente": "Ce qui a été expédié sans être annoncé, et annoncé sans être expédié.",
+    "Scans reçus": "Tout ce qui est arrivé du copieur et ce que chaque scan est devenu.",
+    VUE_GESTION: "Référentiels, droits d'accès et réglages de la solution.",
+}
 # Vues qui exploitent toute la largeur : le fil d'Ariane y est remplacé par un
 # titre compact, pour laisser la hauteur d'écran à l'image en relecture.
 VUES_PLEIN_ECRAN = {"Scans à valider (achat)", "Scans à valider (vente)"}
+SENS_DE_LA_VUE = {"Scans à valider (achat)": repository.SENS_ACHAT,
+                  "Scans à valider (vente)": repository.SENS_VENTE}
 
 # Colonne visée par le filtre de période des vues BL.
 LIBELLES_CHAMP_DATE = ["📅 Date d'opération", "🖊️ Date de saisie"]
@@ -161,14 +181,15 @@ def _deserialiser_valeur(cle: str, valeur):
 
 def gestion_ecrans(vue_id: str, cles: list[str]) -> None:
     """Contrôle discret « 🖥️ Écrans » : sauvegarde l'état courant (filtres,
-    tri, colonnes) sous un nom, rappelle un écran d'un clic, définit l'écran
-    par défaut de la vue (appliqué à chaque reconnexion)."""
+    tri, colonnes) sous un nom et le rappelle d'un clic. Les derniers filtres
+    utilisés sont, eux, mémorisés automatiquement (`memoriser_filtres`)."""
     with st.popover("🖥️ Écrans", width="content"):
         try:
             ecrans = repository.lister_ecrans(utilisateur, vue_id)
         except Exception as e:
             st.caption(f"Écrans indisponibles : {e}")
             return
+        ecrans = ecrans[ecrans["nom"] != NOM_DERNIER_ETAT]
         if not ecrans.empty:
             st.caption("Mes écrans :")
             for _, ligne in ecrans.iterrows():
@@ -190,8 +211,10 @@ def gestion_ecrans(vue_id: str, cles: list[str]) -> None:
                     st.rerun()
             st.divider()
         nom = st.text_input("Nom de l'écran", key=f"ec_nom_{vue_id}",
-                            placeholder="Ex. « EDI NOK de la semaine »").strip()
-        defaut = st.checkbox("Écran par défaut de cette vue", key=f"ec_def_{vue_id}")
+                            placeholder="Ex. « Mes fournisseurs, cette semaine »").strip()
+        defaut = st.checkbox("Écran de départ de cette vue", key=f"ec_def_{vue_id}",
+                             help="Appliqué à votre toute première visite de la "
+                                  "vue ; ensuite, vos derniers filtres sont repris.")
         if st.button("💾 Enregistrer l'écran actuel", key=f"ec_save_{vue_id}",
                      type="primary", width="stretch", disabled=not nom):
             etat = {k: _serialiser_valeur(k, st.session_state.get(k)) for k in cles}
@@ -203,34 +226,59 @@ def gestion_ecrans(vue_id: str, cles: list[str]) -> None:
                 st.error(f"Enregistrement impossible : {e}")
 
 
-def appliquer_ecran_defaut(vue_id: str, cles: list[str]) -> None:
-    """À CHAQUE arrivée sur la vue (changement de vue ou reconnexion),
-    charge l'écran par défaut : celui défini par l'utilisateur s'il existe,
-    sinon l'écran standard (retour aux défauts des filtres)."""
-    premiere_fois = not st.session_state.get(f"ecran_defaut_fait_{vue_id}")
-    changement = st.session_state.pop("charger_ecran_defaut", False)
-    if not premiere_fois and not changement:
+NOM_DERNIER_ETAT = "__dernier__"     # écran réservé : derniers filtres utilisés
+
+
+def memoriser_filtres(vue_id: str, cles: list[str]) -> None:
+    """Rend les filtres d'une vue PERSISTANTS.
+
+    Streamlit oublie la valeur d'un filtre dès que son widget n'est plus
+    affiché — donc à chaque changement de vue. Cette fonction, appelée au
+    début de chaque vue (avant ses widgets) :
+
+    * à l'ARRIVÉE sur la vue, restitue les derniers filtres utilisés : ceux de
+      la session en cours, sinon ceux de la dernière visite (enregistrés par
+      utilisateur), sinon l'écran par défaut choisi par l'utilisateur ;
+    * ensuite, à chaque interaction, mémorise l'état courant.
+
+    Les filtres survivent ainsi au changement de vue, au rechargement de la
+    page et à la reconnexion."""
+    memoire = st.session_state.setdefault("_filtres_memoire", {})
+    restaures = st.session_state.setdefault("_filtres_restaures", set())
+    if vue_id not in restaures:
+        restaures.add(vue_id)
+        etat = memoire.get(vue_id)
+        if etat is None:
+            try:
+                ecrans = repository.lister_ecrans(utilisateur, vue_id)
+                dernier = ecrans[ecrans["nom"] == NOM_DERNIER_ETAT]
+                defaut = ecrans[ecrans["est_defaut"]]
+                source = dernier if not dernier.empty else defaut
+                etat = json.loads(source.iloc[0]["etat"]) if not source.empty else None
+            except Exception:
+                etat = None
+        if etat:
+            memoire[vue_id] = etat
+            maj = {}
+            for cle in cles:
+                if cle not in etat:
+                    continue
+                valeur = _deserialiser_valeur(cle, etat[cle])
+                if st.session_state.get(cle, None) != valeur:
+                    maj[cle] = valeur
+            if maj:
+                st.session_state.setdefault("maj_filtres", {}).update(maj)
+                st.rerun()
         return
-    st.session_state[f"ecran_defaut_fait_{vue_id}"] = True
-    try:
-        ecrans = repository.lister_ecrans(utilisateur, vue_id)
-        defauts = ecrans[ecrans["est_defaut"]] if not ecrans.empty else ecrans
-    except Exception:
-        return
-    maj = st.session_state.setdefault("maj_filtres", {})
-    if defauts is not None and not defauts.empty:
+    etat = {cle: _serialiser_valeur(cle, st.session_state[cle])
+            for cle in cles if cle in st.session_state}
+    if etat and etat != memoire.get(vue_id):
+        memoire[vue_id] = etat
         try:
-            etat = json.loads(defauts.iloc[0]["etat"])
+            repository.sauver_ecran(utilisateur, vue_id, NOM_DERNIER_ETAT,
+                                    json.dumps(etat, default=str), False)
         except Exception:
-            return
-        for k in cles:
-            maj[k] = _deserialiser_valeur(k, etat.get(k))
-        st.rerun()
-    elif changement:
-        # Pas d'écran par défaut : écran standard (défauts des widgets).
-        for k in cles:
-            maj[k] = EFFACER
-        st.rerun()
+            logger.warning("Filtres de « %s » non enregistrés", vue_id)
 
 
 @st.dialog("🗓️ Période personnalisée")
@@ -347,6 +395,27 @@ st.session_state.setdefault("nav_vue", VUES_VISIBLES[0])
 if st.session_state.nav_vue not in VUES_VISIBLES:
     st.session_state.nav_vue = VUES_VISIBLES[0]
 
+try:
+    FILE = repository.compteurs_file()
+except Exception:
+    FILE = {}
+
+
+def _a_traiter(sens: str) -> int:
+    """Ce qui attend une décision humaine dans un sens."""
+    return (FILE.get((sens, repository.STATUT_SCAN_A_VALIDER), 0)
+            + FILE.get((sens, repository.STATUT_SCAN_A_DECOUPER), 0))
+
+
+def aller_a(nouvelle_vue: str) -> None:
+    """Change de vue. Les filtres de la vue d'arrivée sont restitués."""
+    if nouvelle_vue != st.session_state.get("nav_vue"):
+        _fermer_scan_ouvert()
+    st.session_state.nav_vue = nouvelle_vue
+    st.session_state.pop("_filtres_restaures", None)
+    st.rerun()
+
+
 with st.sidebar:
     ui.afficher_logo()
     st.divider()
@@ -355,19 +424,19 @@ with st.sidebar:
         for icone, v in vues:
             actif = st.session_state.nav_vue == v
             libelle = LIBELLES_VUES.get(v, v)
+            # Pastille : ce qui attend une décision dans cette vue.
+            attente = _a_traiter(SENS_DE_LA_VUE[v]) if v in SENS_DE_LA_VUE else 0
+            if v == "Scans reçus":
+                attente = sum(n for (_, statut), n in FILE.items()
+                              if statut == repository.STATUT_SCAN_ERREUR)
+            if attente:
+                libelle = f"{libelle}  ·  {attente}"
             if st.button(f"{icone}  {libelle}", key=f"nav_{v}", width="stretch",
                          type="primary" if actif else "secondary"):
-                st.session_state.nav_vue = v
-                # À chaque changement de vue, l'écran par défaut de la vue
-                # cible (standard ou défini par l'utilisateur) est rechargé.
-                st.session_state.charger_ecran_defaut = True
-                # Quitter l'archivage libère les threads d'analyse en cours.
-                if v not in VUES_PLEIN_ECRAN:
-                    _fermer_scan_ouvert()
-                st.rerun()
+                aller_a(v)
 
 vue = st.session_state.nav_vue
-section = SECTION_DE_LA_VUE.get(vue, "Général")
+section = SECTION_DE_LA_VUE.get(vue, "")
 NIVEAU = rbac.niveau_vue(vue, CTX_RBAC)
 LECTURE_SEULE = NIVEAU == rbac.LECTURE
 
@@ -379,331 +448,11 @@ ui.entete_app("Administration des BL", utilisateur=utilisateur,
 ui.show_flash()
 
 
-# =====================================================================
-# TABLEAU DE BORD — KPI avec deltas + graphiques
-# =====================================================================
-def render_dashboard() -> None:
-    st.markdown("### 📊 Tableau de bord")
-
-    dmin, dmax, sel_per = filtre_periode("dash", defaut=("Ce mois",))
-    c1, c2, c3 = st.columns([2, 2, 3])
-    portee_sel = c1.segmented_control(
-        "Périmètre", ["🛒 Achat", "🚚 Vente", "🌐 Tous"],
-        default="🛒 Achat", key="dash_portee",
-    )
-    gest_sel = c2.selectbox(
-        "Gestionnaire achat",
-        [""] + repository.lister_gestionnaires(),
-        key="dash_gest",
-        disabled=portee_sel == "🚚 Vente",
-        help="Le portefeuille gestionnaire ne s'applique qu'aux fournisseurs.",
-    )
-    if portee_sel == "🚚 Vente":
-        gest_sel = ""
-    f_tiers = c3.text_input("Fournisseur / client contient", key="dash_tiers").strip()
-
-    chips = chips_periode("dash", sel_per)
-    if portee_sel:
-        chips.append((portee_sel, "dash_portee", None))
-    if gest_sel:
-        chips.append((f"👤 {gest_sel}", "dash_gest", None))
-    if f_tiers:
-        chips.append((f"🔎 « {f_tiers} »", "dash_tiers", ""))
-    afficher_chips(chips, "dash")
-
-    ajd = repository.maintenant_local().date()
-    dmin = dmin or ajd.replace(day=1)
-    dmax = dmax or ajd
-
-    def _filtrer(d: pd.DataFrame, avec_portee: bool = True) -> pd.DataFrame:
-        if d is None or d.empty:
-            return pd.DataFrame(columns=["type_operation", "statut_bl",
-                                         "nom_fournisseur", "date_reception",
-                                         "plage_horaire"])
-        if avec_portee:
-            if portee_sel == "🛒 Achat":
-                d = d[d["type_operation"].isin(repository.TYPES_ACHAT)]
-            elif portee_sel == "🚚 Vente":
-                d = d[d["type_operation"].isin(repository.TYPES_VENTE)]
-        if f_tiers:
-            d = d[d["nom_fournisseur"].fillna("").str.lower().str.contains(f_tiers.lower())]
-        if gest_sel:
-            frs = set(repository.lire_portefeuilles(gestionnaire=gest_sel)["nom_fournisseur"])
-            d = d[d["nom_fournisseur"].isin(frs)]
-        return d
-
-    try:
-        df = _filtrer(repository.lire_bl_pour_dashboard(dmin, dmax))
-        duree = (dmax - dmin).days + 1
-        df_prec = _filtrer(repository.lire_bl_pour_dashboard(
-            dmin - datetime.timedelta(days=duree), dmin - datetime.timedelta(days=1)))
-        sens_desadv = (
-            [repository.SENS_ACHAT] if portee_sel == "🛒 Achat"
-            else [repository.SENS_VENTE] if portee_sel == "🚚 Vente"
-            else [repository.SENS_ACHAT, repository.SENS_VENTE]
-        )
-        desadv_frames = [repository.lire_desadv(sens) for sens in sens_desadv]
-        desadv = pd.concat(
-            [frame for frame in desadv_frames if frame is not None and not frame.empty],
-            ignore_index=True,
-        ) if any(frame is not None and not frame.empty for frame in desadv_frames) else pd.DataFrame()
-    except Exception as e:
-        st.error(f"Erreur de lecture de la base : {e}")
-        st.stop()
-
-    # DESADV achat sur la période, mêmes filtres tiers/gestionnaire.
-    if desadv is None or desadv.empty:
-        desadv = pd.DataFrame(columns=["numero_bl", "nom_fournisseur",
-                                       "integrationdate", "statut_edi"])
-    desadv = desadv.dropna(subset=["integrationdate"]).copy()
-    desadv["d"] = pd.to_datetime(desadv["integrationdate"]).dt.date
-    desadv = desadv[(desadv["d"] >= dmin) & (desadv["d"] <= dmax)]
-    if f_tiers:
-        desadv = desadv[desadv["nom_fournisseur"].fillna("").str.lower()
-                        .str.contains(f_tiers.lower())]
-    if gest_sel:
-        frs = set(repository.lire_portefeuilles(gestionnaire=gest_sel)["nom_fournisseur"])
-        desadv = desadv[desadv["nom_fournisseur"].isin(frs)]
-
-    def _kpis(d: pd.DataFrame) -> dict:
-        est = d["type_operation"] if not d.empty else pd.Series(dtype=object)
-        rec = int((est == repository.TYPE_RECEPTION).sum())
-        nok = int(((est == repository.TYPE_RECEPTION) &
-                   (d["statut_bl"] == repository.STATUT_EDI_NOK)).sum()) if not d.empty else 0
-        return {"total": len(d), "rec": rec,
-                "exp": int((est == repository.TYPE_EXPEDITION).sum()),
-                "nok": nok}
-
-    k, kp = _kpis(df), _kpis(df_prec)
-    taux = f"{100 * k['nok'] / k['rec']:.0f} %" if k["rec"] else "—"
-    desadv_nok = int((desadv["statut_edi"] == "EDI NOK").sum())
-
-    cols = st.columns(6)
-    cols[0].metric("BL (période)", k["total"], delta=k["total"] - kp["total"])
-    cols[1].metric("Réceptions", k["rec"], delta=k["rec"] - kp["rec"])
-    cols[2].metric("Expéditions", k["exp"], delta=k["exp"] - kp["exp"])
-    cols[3].metric("RECEPTIONS NOK", k["nok"], delta=k["nok"] - kp["nok"],
-                   delta_color="inverse",
-                   help="Réceptions saisies avec l'état EDI NOK.")
-    cols[4].metric("Taux réceptions NOK", taux)
-    cols[5].metric("DESADV NOK", desadv_nok,
-                   help="Avis d'expédition du périmètre dont le message EDI est "
-                        "en erreur (messagestate = 3), sur la période filtrée.")
-    st.caption(f"Période {dmin:%d/%m/%Y} → {dmax:%d/%m/%Y} · deltas vs période "
-               "précédente de même durée.")
-
-    # =================================================================
-    # ACTIVITÉ — heatmap façon « contributions GitHub », deux visuels au
-    # choix. Ces visuels IGNORENT les filtres de dates (année civile pour le
-    # quotidien, trimestre en cours pour les plages horaires) mais suivent
-    # les filtres périmètre / tiers / gestionnaire.
-    # =================================================================
-    st.markdown("#### Activité")
-    mode_activite = st.segmented_control(
-        "Visuel d'activité", ["📅 Par jour (année en cours)",
-                              "🕑 Par plage horaire (trimestre)"],
-        default="📅 Par jour (année en cours)", key="dash_activite",
-        label_visibility="collapsed")
-
-    VERTS = ["#EBEDF0", "#C6E48B", "#7BC96F", "#43B02A", "#196127"]
-    jours_fr = ["Lun", "Mar", "Mer", "Jeu", "Ven", "Sam", "Dim"]
-
-    if mode_activite == "🕑 Par plage horaire (trimestre)":
-        # Trimestre en cours, réceptions et expéditions NOUVELLES uniquement.
-        t_deb = datetime.date(ajd.year, 3 * ((ajd.month - 1) // 3) + 1, 1)
-        t_fin = (datetime.date(ajd.year, t_deb.month + 3, 1) - datetime.timedelta(days=1)
-                 if t_deb.month <= 9 else datetime.date(ajd.year, 12, 31))
-        try:
-            df_tri = _filtrer(repository.lire_bl_pour_dashboard(t_deb, t_fin))
-        except Exception as e:
-            st.error(f"Erreur de lecture : {e}")
-            df_tri = pd.DataFrame()
-        df_tri = df_tri[df_tri["type_operation"].isin(
-            [repository.TYPE_RECEPTION, repository.TYPE_EXPEDITION])] if not df_tri.empty else df_tri
-        base = (df_tri.dropna(subset=["date_reception", "plage_horaire"]).copy()
-                if not df_tri.empty else pd.DataFrame())
-        grille = pd.MultiIndex.from_product(
-            [pd.date_range(t_deb, min(t_fin, ajd), freq="D"),
-             repository.PLAGES_HORAIRES], names=["d", "Plage"]).to_frame(index=False)
-        if base.empty:
-            activite = grille.assign(BL=0.0)
-        else:
-            base["d"] = pd.to_datetime(base["date_reception"])
-            compte = (base.groupby(["d", "plage_horaire"]).size().rename("BL")
-                      .reset_index().rename(columns={"plage_horaire": "Plage"}))
-            activite = grille.merge(compte, on=["d", "Plage"], how="left").fillna({"BL": 0})
-        activite["Date"] = activite["d"].dt.strftime("%d/%m/%Y")
-        heatmap = (
-            alt.Chart(activite).mark_rect(cornerRadius=2, stroke="#FFFFFF",
-                                          strokeWidth=1.5).encode(
-                x=alt.X("d:O", title=None,
-                        axis=alt.Axis(labelExpr="date(toDate(datum.value)) == 1 || "
-                                                "date(toDate(datum.value)) == 15 ? "
-                                                "timeFormat(toDate(datum.value), '%d %b') : ''",
-                                      labelAngle=0, labelFontSize=11, tickSize=0)),
-                y=alt.Y("Plage:N", sort=repository.PLAGES_HORAIRES, title=None,
-                        axis=alt.Axis(labelFontSize=11)),
-                color=alt.Color("BL:Q", title="BL", scale=alt.Scale(range=VERTS),
-                                legend=alt.Legend(orient="right")),
-                tooltip=["Date", "Plage", alt.Tooltip("BL:Q", format=".0f")],
-            ).properties(height=230)
-        )
-        st.altair_chart(heatmap, use_container_width=True)
-        st.caption(f"Réceptions et expéditions par plage horaire — trimestre en "
-                   f"cours ({t_deb:%d/%m} → {t_fin:%d/%m}), hors archivages ; "
-                   "indépendant des filtres de dates.")
-    else:
-        # Année civile en cours, BL NOUVEAUX uniquement (hors archivages).
-        a_deb, a_fin = datetime.date(ajd.year, 1, 1), datetime.date(ajd.year, 12, 31)
-        try:
-            df_an = _filtrer(repository.lire_bl_pour_dashboard(a_deb, a_fin))
-        except Exception as e:
-            st.error(f"Erreur de lecture : {e}")
-            df_an = pd.DataFrame()
-        df_an = df_an[df_an["type_operation"].isin(
-            [repository.TYPE_RECEPTION, repository.TYPE_EXPEDITION])] if not df_an.empty else df_an
-        tmp = (df_an.dropna(subset=["date_reception"]).copy()
-               if not df_an.empty else pd.DataFrame())
-        calendrier = pd.DataFrame({"d": pd.date_range(a_deb, a_fin, freq="D")})
-        if tmp.empty:
-            par_jour = calendrier.assign(BL=0.0)
-        else:
-            tmp["d"] = pd.to_datetime(tmp["date_reception"])
-            par_jour = (tmp.groupby("d").size().rename("BL").reset_index()
-                        .merge(calendrier, on="d", how="right").fillna({"BL": 0}))
-        par_jour["Semaine"] = (par_jour["d"]
-                               - pd.to_timedelta(par_jour["d"].dt.weekday, unit="D"))
-        par_jour["Jour"] = par_jour["d"].dt.weekday.map(dict(enumerate(jours_fr)))
-        par_jour["Date"] = par_jour["d"].dt.strftime("%d/%m/%Y")
-        heatmap = (
-            alt.Chart(par_jour).mark_rect(cornerRadius=2, stroke="#FFFFFF",
-                                          strokeWidth=1.5).encode(
-                x=alt.X("Semaine:O", title=None,
-                        axis=alt.Axis(labelExpr="date(toDate(datum.value)) <= 7 ? "
-                                                "timeFormat(toDate(datum.value), '%b') : ''",
-                                      labelAngle=0, labelFontSize=11, tickSize=0)),
-                y=alt.Y("Jour:N", sort=jours_fr, title=None,
-                        axis=alt.Axis(labelFontSize=11)),
-                color=alt.Color("BL:Q", title="BL / jour", scale=alt.Scale(range=VERTS),
-                                legend=alt.Legend(orient="right")),
-                tooltip=["Date", alt.Tooltip("BL:Q", format=".0f")],
-            ).properties(height=170)
-        )
-        st.altair_chart(heatmap, use_container_width=True)
-        st.caption(f"BL nouveaux (réceptions + expéditions, hors archivages) — "
-                   f"année {ajd.year} complète ; indépendant des filtres de dates.")
-
-    # =================================================================
-    # ÉVOLUTION DES NOK EN % (réceptions uniquement) — suit TOUS les filtres.
-    # =================================================================
-    col_evo, col_top = st.columns([1.4, 1])
-    with col_evo:
-        st.markdown("#### Évolution des NOK (%)")
-        rec = df[df["type_operation"] == repository.TYPE_RECEPTION] \
-            .dropna(subset=["date_reception"]).copy()
-        series = []
-        if not rec.empty:
-            rec["d"] = pd.to_datetime(rec["date_reception"]).dt.date
-            g = rec.groupby("d")
-            evo_rec = (100 * g.apply(
-                lambda x: (x["statut_bl"] == repository.STATUT_EDI_NOK).mean(),
-                include_groups=False)).rename("Taux").reset_index()
-            evo_rec["Série"] = "RECEPTIONS NOK"
-            series.append(evo_rec)
-        if not desadv.empty:
-            gd = desadv.groupby("d")
-            evo_dsd = (100 * gd.apply(
-                lambda x: (x["statut_edi"] == "EDI NOK").mean(),
-                include_groups=False)).rename("Taux").reset_index()
-            evo_dsd["Série"] = "DESADV NOK"
-            series.append(evo_dsd)
-        if not series:
-            st.caption("Aucune réception ni DESADV sur la période filtrée.")
-        else:
-            evolution = pd.concat(series, ignore_index=True)
-            courbe = (
-                alt.Chart(evolution).mark_line(point=True, strokeWidth=2.5).encode(
-                    x=alt.X("d:T", title=None,
-                            axis=alt.Axis(format="%d/%m", labelAngle=0)),
-                    y=alt.Y("Taux:Q", title="% NOK",
-                            scale=alt.Scale(domain=[0, 100])),
-                    color=alt.Color("Série:N", title=None,
-                                    scale=alt.Scale(domain=["RECEPTIONS NOK", "DESADV NOK"],
-                                                    range=["#E4572E", "#0F62A6"]),
-                                    legend=alt.Legend(orient="top")),
-                    tooltip=[alt.Tooltip("d:T", title="Date", format="%d/%m/%Y"),
-                             "Série", alt.Tooltip("Taux:Q", format=".0f", title="% NOK")],
-                ).properties(height=290)
-            )
-            st.altair_chart(courbe, use_container_width=True)
-
-    # =================================================================
-    # TOP 10 DES PIRES FOURNISSEURS — % (réceptions NOK + DESADV NOK).
-    # =================================================================
-    with col_top:
-        tiers_dashboard = "fournisseurs" if portee_sel == "🛒 Achat" else (
-            "clients" if portee_sel == "🚚 Vente" else "tiers"
-        )
-        # Lecture : « quelle part du problème EDI ce tiers représente-t-il ? »
-        # (et non « quel est son taux d'échec ? »). Un tiers à 100 % d'échec
-        # sur 2 flux ne doit pas masquer celui qui concentre 300 NOK.
-        st.markdown(f"#### Top 10 {tiers_dashboard} (part des EDI NOK)")
-        rec_frs = df[df["type_operation"] == repository.TYPE_RECEPTION]
-        par_frs = []
-        if not rec_frs.empty:
-            g = rec_frs.groupby(rec_frs["nom_fournisseur"].fillna("—"))
-            par_frs.append(pd.DataFrame({
-                "total": g.size(),
-                "nok": g.apply(lambda x: (x["statut_bl"] == repository.STATUT_EDI_NOK).sum(),
-                               include_groups=False)}))
-        if not desadv.empty:
-            gd = desadv.groupby(desadv["nom_fournisseur"].fillna("—"))
-            par_frs.append(pd.DataFrame({
-                "total": gd.size(),
-                "nok": gd.apply(lambda x: (x["statut_edi"] == "EDI NOK").sum(),
-                                include_groups=False)}))
-        if not par_frs:
-            st.caption("Aucune donnée sur la période filtrée.")
-        else:
-            cumul = pd.concat(par_frs).groupby(level=0).sum()
-            cumul = cumul[cumul["total"] > 0]
-            total_nok = int(cumul["nok"].sum())
-            if not total_nok:
-                st.success("Aucun NOK sur la période : rien à signaler. ✅")
-            else:
-                # Part du tiers dans le TOTAL des NOK du périmètre filtré.
-                cumul["Part"] = (100 * cumul["nok"] / total_nok).round(1)
-                pires = (cumul[cumul["nok"] > 0]
-                         .sort_values(["nok", "total"], ascending=False)
-                         .head(10).rename_axis("Fournisseur").reset_index())
-                barres = (
-                    alt.Chart(pires).mark_bar(color="#E4572E", cornerRadiusEnd=3).encode(
-                        x=alt.X("Part:Q", title=f"% des {total_nok} EDI NOK du périmètre"),
-                        y=alt.Y("Fournisseur:N", sort="-x", title=None,
-                                axis=alt.Axis(labelFontSize=12, labelLimit=280)),
-                        tooltip=["Fournisseur",
-                                 alt.Tooltip("Part:Q", title="Part des NOK (%)",
-                                             format=".1f"),
-                                 alt.Tooltip("nok:Q", title="NOK"),
-                                 alt.Tooltip("total:Q", title="Flux contrôlés")],
-                    ).properties(height=290)
-                )
-                st.altair_chart(barres, use_container_width=True)
-                st.caption(
-                    f"Les 10 premiers concentrent "
-                    f"{pires['Part'].sum():.0f} % des {total_nok} EDI NOK de la "
-                    "période et du périmètre filtrés.")
-
-
-# =====================================================================
-# BOÎTES DE DIALOGUE
-# =====================================================================
 @st.dialog("✏️ Fiche du BL", width="medium")
 def dialog_modifier_bl(bl: dict, ids_photos: list[str], cle_grille: str):
     rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
     type_op = bl.get("type_operation") or repository.TYPE_RECEPTION
     avec_pq = repository.operation_avec_plage_et_quai(type_op)
-    avec_st = repository.operation_avec_statut(type_op)
     tiers_lib = repository.libelle_tiers(type_op)
     type_tiers = (repository.TIERS_CLIENT if type_op in repository.TYPES_VENTE
                   else repository.TIERS_FOURNISSEUR)
@@ -730,10 +479,6 @@ def dialog_modifier_bl(bl: dict, ids_photos: list[str], cle_grille: str):
             index_quai = quais.index(bl["quai_reception"]) if bl.get("quai_reception") in quais else None
             quai = st.selectbox("Quai", options=quais, index=index_quai, placeholder="Non renseigné")
             commentaire = st.text_area("Commentaire", value=bl.get("comment_bl") or "", max_chars=1000)
-        statut_choix = None
-        if avec_st:
-            statut_choix = st.radio("État de réception", ["OK", "EDI NOK"], horizontal=True,
-                                    index=0 if bl.get("statut_bl") == repository.STATUT_OK else 1)
 
         if st.form_submit_button("💾 Enregistrer", type="primary", width="stretch"):
             champs = {"numero_bl": numero.strip(), "date_reception": date_op,
@@ -744,9 +489,6 @@ def dialog_modifier_bl(bl: dict, ids_photos: list[str], cle_grille: str):
                     champs["plage_horaire"] = plage
                 if quai:
                     champs["quai_reception"] = quai
-            if avec_st:
-                champs["statut_bl"] = (repository.STATUT_OK if statut_choix == "OK"
-                                       else repository.STATUT_EDI_NOK)
             st.session_state["fiche_a_confirmer"] = champs
 
     # Confirmation en deux temps, dans la même boîte de dialogue.
@@ -809,8 +551,6 @@ def dialog_export_pdf(bl: dict, ids_photos: list[str]):
         (repository.libelle_tiers(type_op or repository.TYPE_RECEPTION),
          bl.get("nom_fournisseur")),
         ("Quai", bl.get("quai_reception")),
-        ("État de réception", ui.libelle_statut(bl.get("statut_bl"))
-         if repository.operation_avec_statut(type_op) else "—"),
         ("Commentaire", bl.get("comment_bl")),
         ("Saisi par / le", f"{bl.get('saisie_par') or '—'} · {bl.get('saisie_le') or '—'}"),
         ("Modifié par / le", f"{bl.get('modifie_par') or '—'} · {bl.get('modifie_le') or '—'}"),
@@ -902,38 +642,6 @@ def dialog_confirmer_grille(nom_ref: str, nom_vue: str, df_avant: pd.DataFrame,
         st.rerun()
 
 
-@st.dialog("✅ Confirmation")
-def dialog_confirmer_ok(df: pd.DataFrame, ids: list[str], cle_grille: str):
-    rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
-    nb_nok = int((df[df["id_bl"].isin(ids)]["statut_bl"]
-                  == repository.STATUT_EDI_NOK).sum())
-    st.warning(f"Passer à OK les BL EDI NOK sélectionnés ({nb_nok} concerné(s) "
-               f"sur {len(ids)}) ?")
-    col_oui, col_non = st.columns(2)
-    if col_oui.button("✅ Confirmer", type="primary", width="stretch"):
-        bascules = 0
-        for id_bl in ids:
-            ligne = df[df["id_bl"] == id_bl].iloc[0]
-            if ligne["statut_bl"] != repository.STATUT_EDI_NOK:
-                continue
-            repository.mettre_a_jour_bl(
-                id_bl,
-                {"statut_bl": repository.STATUT_OK},
-                utilisateur,
-                expected_version=int(ligne["version"]),
-            )
-            bascules += 1
-        if bascules:
-            message = f"{bascules} BL passé(s) à OK."
-        else:
-            message = "Aucun BL EDI NOK dans la sélection."
-        ui.set_flash("success" if bascules else "info", message)
-        _vider_grille(cle_grille)
-        st.rerun()
-    if col_non.button("Annuler", width="stretch"):
-        st.rerun()
-
-
 @st.dialog("♻️ Confirmation")
 def dialog_confirmer_restauration(df: pd.DataFrame, ids: list[str], cle_grille: str):
     rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
@@ -956,7 +664,6 @@ def dialog_confirmer_restauration(df: pd.DataFrame, ids: list[str], cle_grille: 
 # VUES « BL » (réception / expédition) — KPI + grille + ruban d'actions
 # =====================================================================
 def vue_bl(nom_vue: str, types: list[str]) -> None:
-    avec_statut = repository.TYPE_RECEPTION in types
     achat = types == repository.TYPES_ACHAT
     tiers_lib = "Fournisseur" if achat else "Client"
     lecture = LECTURE_SEULE
@@ -965,11 +672,9 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
     cles_ecran = [f"per_bl_{nom_vue}", f"perso_bl_{nom_vue}", f"f_num_{nom_vue}",
                   f"f_frs_{nom_vue}", f"f_sup_{nom_vue}", f"cols_{nom_vue}",
                   f"f_champdate_{nom_vue}"]
-    if avec_statut:
-        cles_ecran.append(f"f_st_{nom_vue}")
     if achat:
         cles_ecran.append(f"f_gest_{nom_vue}")
-    appliquer_ecran_defaut(f"bl:{nom_vue}", cles_ecran)
+    memoriser_filtres(f"bl:{nom_vue}", cles_ecran)
 
     # --- Filtres (boutons + saisies) ---
     with st.expander("🔍 Filtres", expanded=False):
@@ -985,24 +690,15 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
         c1, c2 = st.columns(2)
         f_numero = c1.text_input("Numéro contient", key=f"f_num_{nom_vue}").strip()
         f_tiers = c2.text_input(f"{tiers_lib} contient", key=f"f_frs_{nom_vue}").strip()
-        if avec_statut:
-            f_statut = st.pills("État", ["🟥 EDI NOK", "✅ OK"], key=f"f_st_{nom_vue}",
-                                default="🟥 EDI NOK")
-        else:
-            f_statut = None
         if achat:
             f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
                               key=f"f_gest_{nom_vue}") or ""
         else:
             f_gest = ""
         f_suppr = st.checkbox("Inclure les BL supprimés", key=f"f_sup_{nom_vue}")
-    statut = {"✅ OK": repository.STATUT_OK,
-              "🟥 EDI NOK": repository.STATUT_EDI_NOK}.get(f_statut)
 
     # --- Écrans + colonnes affichées (contrôles discrets) ---
     colonnes_dispo = ["Numéro", "Date", "Plage", tiers_lib, "Quai"]
-    if avec_statut:
-        colonnes_dispo.append("État")
     colonnes_dispo += ["DESADV", "Opération", "Commentaire", "Pages",
                        "Saisi par", "Saisi le", "Supprimé"]
     cle_cols = f"cols_{nom_vue}"
@@ -1025,8 +721,6 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
         chips.append((f"N° « {f_numero} »", f"f_num_{nom_vue}", ""))
     if f_tiers:
         chips.append((f"{tiers_lib} « {f_tiers} »", f"f_frs_{nom_vue}", ""))
-    if f_statut:
-        chips.append((f_statut, f"f_st_{nom_vue}", None))
     if f_gest:
         chips.append((f"👤 {f_gest}", f"f_gest_{nom_vue}", None))
     if f_suppr:
@@ -1035,8 +729,8 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
                    cles_effacer=[c for c in cles_ecran if c != f"cols_{nom_vue}"])
 
     # Pagination et sélection réinitialisées quand les filtres changent.
-    signature = (f_numero, f_tiers, str(dmin), str(dmax), f_statut, f_gest,
-                 f_suppr, champ_date)
+    signature = (f_numero, f_tiers, str(dmin), str(dmax), f_gest, f_suppr,
+                 champ_date)
     cle_page, cle_grille = f"page_{nom_vue}", f"grille_{nom_vue}"
     if st.session_state.get(f"sig_{nom_vue}") != signature:
         st.session_state[f"sig_{nom_vue}"] = signature
@@ -1047,7 +741,7 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
     try:
         df, total = repository.rechercher_bl(
             numero=f_numero, fournisseur=f_tiers, types=types,
-            date_min=dmin, date_max=dmax, statut=statut, gestionnaire=f_gest,
+            date_min=dmin, date_max=dmax, gestionnaire=f_gest,
             inclure_supprimes=f_suppr, page=page, page_size=TAILLE_PAGE,
             champ_date=champ_date,
         )
@@ -1060,19 +754,10 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
         st.error(f"Erreur de lecture de la base : {e}")
         st.stop()
 
-    # --- KPI du périmètre filtré (hors filtre d'état) ---
-    if avec_statut:
-        taux = f"{100 * stats['nok'] / stats['total']:.0f} %" if stats["total"] else "—"
-        k = st.columns(5)
-        k[0].metric("BL (périmètre)", stats["total"])
-        k[1].metric("EDI NOK", stats["nok"])
-        k[2].metric("OK", stats["ok"])
-        k[3].metric("Taux EDI NOK", taux)
-        k[4].metric("Pages jointes", stats["pages"])
-    else:
-        k = st.columns(2)
-        k[0].metric("BL (périmètre)", stats["total"])
-        k[1].metric("Pages jointes", stats["pages"])
+    # --- KPI du périmètre filtré ---
+    k = st.columns(4)
+    k[0].metric("BL (périmètre)", stats["total"])
+    k[1].metric("Pages jointes", stats["pages"])
 
     ruban = st.container()                     # rempli après la grille (sélection à jour)
 
@@ -1089,8 +774,6 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
             tiers_lib: df["nom_fournisseur"],
             "Quai": df["quai_reception"],
         }
-        if avec_statut:
-            colonnes["État"] = df["statut_bl"].map(ui.libelle_statut)
         rappro = (df["desadv_rapproche"] if "desadv_rapproche" in df.columns
                   else pd.Series([None] * len(df)))
         colonnes.update({
@@ -1146,8 +829,6 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
             selection["est_supprime"].fillna(False).astype(bool).all())
         if not lecture:
             specs.insert(1, ("✏️ Modifier", "mod", n != 1, 1.3))
-            if avec_statut:
-                specs.append(("✅ Passer à OK", "ok", n == 0, 1.5))
             specs += [("🗑️ Supprimer", "sup", n == 0, 1.4),
                       ("♻️ Restaurer", "res", not tous_supprimes, 1.4)]
         cols = st.columns([s[3] for s in specs] + [2.2])
@@ -1155,7 +836,6 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
         for i, (label, code, disabled, _) in enumerate(specs):
             aide = ("Cliquez sur une ligne pour la sélectionner."
                     if code in ("mod", "img", "pdf", "his")
-                    else "Passe les BL EDI NOK sélectionnés à OK." if code == "ok"
                     else "Sélectionnez uniquement des BL supprimés." if code == "res"
                     else None)
             clics[code] = cols[i].button(label, key=f"{code}_{nom_vue}", disabled=disabled,
@@ -1178,8 +858,6 @@ def vue_bl(nom_vue: str, types: list[str]) -> None:
         if clics["his"]:
             ligne = df[df["id_bl"] == ids_selection[0]].iloc[0]
             dialog_historique_bl(ligne["numero_bl"], ligne["id_bl"])
-        if clics.get("ok"):
-            dialog_confirmer_ok(df, ids_selection, cle_grille)
         if clics.get("sup"):
             dialog_supprimer_bls(df, ids_selection, cle_grille)
         if clics.get("res"):
@@ -1234,7 +912,7 @@ def vue_referentiel(nom_ref: str, nom_vue: str, valeurs_fixes: dict | None = Non
 
 
 # =====================================================================
-# VUE « DESADV » — filtres boutons + chips + KPI EDI + grille triable
+# VUE « DESADV » — filtres boutons + chips + grille triable
 # =====================================================================
 def vue_desadv(sens: str) -> None:
     achat = sens == repository.SENS_ACHAT
@@ -1243,15 +921,15 @@ def vue_desadv(sens: str) -> None:
     suffixe = sens.lower()
     lecture = LECTURE_SEULE
 
-    # Fraîcheur du flux EDI, en haut à droite de la vue.
+    # Fraîcheur du flux d'avis d'expédition, en haut à droite de la vue.
     try:
         fraicheur = repository.fraicheur_desadv(sens)
         integration = fraicheur.get("integration")
         creation = fraicheur.get("creation")
         texte_frais = (
-            f"📡 Dernière intégration EDI : "
+            f"📡 Dernière intégration : "
             f"{integration:%d/%m/%Y}" if integration is not None else
-            "📡 Aucune intégration EDI connue")
+            "📡 Aucun avis d'expédition intégré")
         if creation is not None:
             texte_frais += f" · dernier message : {pd.Timestamp(creation):%d/%m/%Y %H:%M}"
     except Exception:
@@ -1261,26 +939,28 @@ def vue_desadv(sens: str) -> None:
                     f"font-size:0.85rem;margin-top:-0.6rem'>{texte_frais}</div>",
                     unsafe_allow_html=True)
 
+    debut = (SETTINGS.rapprochement_debut_achat if achat
+             else SETTINGS.rapprochement_debut_vente)
+    if debut:
+        st.caption(f"Avis d'expédition intégrés à partir du **{debut:%d/%m/%Y}** "
+                   "(Gestion ▸ Paramètres).")
     cles_ecran = [f"per_dsd_{suffixe}", f"perso_dsd_{suffixe}", f"dnum_{suffixe}",
-                  f"dfrs_{suffixe}", f"dsedi_{suffixe}",
+                  f"dfrs_{suffixe}",
                   f"tri_desadv_{suffixe}", f"sens_tri_desadv_{suffixe}"]
     if achat:
         cles_ecran.append(f"dgest_{suffixe}")
-    appliquer_ecran_defaut(f"desadv:{suffixe}", cles_ecran)
+    memoriser_filtres(f"desadv:{suffixe}", cles_ecran)
 
     with st.expander("🔍 Filtres", expanded=False):
         dmin, dmax, sel_per = filtre_periode(f"dsd_{suffixe}", "Période d'intégration")
         c1, c2 = st.columns(2)
         f_num = c1.text_input("Numéro de BL contient", key=f"dnum_{suffixe}").strip()
         f_frs = c2.text_input(f"{tiers_lib} contient", key=f"dfrs_{suffixe}").strip()
-        f_sedi = st.pills("État EDI", ["🟥 EDI NOK", "✅ OK"], key=f"dsedi_{suffixe}",
-                          default="🟥 EDI NOK")
         if achat:
             f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
                               key=f"dgest_{suffixe}") or ""
         else:
             f_gest = ""
-    statut_edi = {"✅ OK": "OK", "🟥 EDI NOK": "EDI NOK"}.get(f_sedi, "")
 
     with st.container(horizontal=True, gap="small"):
         gestion_ecrans(f"desadv:{suffixe}", cles_ecran)
@@ -1290,29 +970,20 @@ def vue_desadv(sens: str) -> None:
         chips.append((f"N° « {f_num} »", f"dnum_{suffixe}", ""))
     if f_frs:
         chips.append((f"{tiers_lib} « {f_frs} »", f"dfrs_{suffixe}", ""))
-    if f_sedi:
-        chips.append((f_sedi, f"dsedi_{suffixe}", None))
     if f_gest:
         chips.append((f"👤 {f_gest}", f"dgest_{suffixe}", None))
     afficher_chips(chips, f"dsdc_{suffixe}",
                    cles_effacer=[c for c in cles_ecran if not c.startswith(("tri_", "sens_tri"))])
 
     try:
-        df = repository.lire_desadv(sens, f_num, f_frs, f_gest, dmin, dmax,
-                                    statut_edi=statut_edi).reset_index(drop=True)
+        df = repository.lire_desadv(sens, f_num, f_frs, f_gest, dmin,
+                                    dmax).reset_index(drop=True)
     except Exception as e:
         st.error(f"Erreur de lecture de la base : {e}")
         st.stop()
 
-    # KPI de l'état des messages EDI (sur le périmètre filtré).
-    nb_ok = int((df["statut_edi"] == "OK").sum())
-    nb_nok = int((df["statut_edi"] == "EDI NOK").sum())
-    taux_nok = f"{100 * nb_nok / len(df):.0f} %" if len(df) else "—"
     k = st.columns(4)
-    k[0].metric("Avis (filtrés)", len(df))
-    k[1].metric("EDI OK", nb_ok)
-    k[2].metric("EDI NOK", nb_nok)
-    k[3].metric("Taux EDI NOK", taux_nok)
+    k[0].metric("Avis d'expédition (filtrés)", len(df))
 
     cle = f"desadv_{suffixe}"
     config = {
@@ -1321,7 +992,6 @@ def vue_desadv(sens: str) -> None:
             tiers_lib, options=repository.lister_tiers(type_tiers), required=True),
         "issuedatetime": st.column_config.DatetimeColumn("Créé le", disabled=True),
         "integrationdate": st.column_config.DateColumn("Date d'intégration", disabled=True),
-        "statut_edi": st.column_config.TextColumn("État EDI", disabled=True),
     }
 
     if lecture:
@@ -1334,11 +1004,10 @@ def vue_desadv(sens: str) -> None:
     df, suffixe_tri = _tri_grille(df, cle, {"numero_bl": "Numéro de BL",
                                             "nom_fournisseur": tiers_lib,
                                             "issuedatetime": "Créé le",
-                                            "integrationdate": "Date d'intégration",
-                                            "statut_edi": "État EDI"})
+                                            "integrationdate": "Date d'intégration"})
     st.caption("Ajoutez / modifiez / supprimez des lignes (numéro de BL unique par sens), "
-               "puis **💾 Enregistrer**. « Créé le », « Date d'intégration » et « État EDI » "
-               "proviennent du flux EDI (lecture seule, rafraîchis par le job).")
+               "puis **💾 Enregistrer**. « Créé le » et « Date d'intégration » proviennent "
+               "de l'ERP (lecture seule, rafraîchis par le job de synchronisation).")
     edite = st.data_editor(df, num_rows="dynamic", width="stretch",
                            key=f"{cle}{suffixe_tri}", hide_index=True, column_config=config)
 
@@ -1356,6 +1025,7 @@ def vue_desadv(sens: str) -> None:
 # VUES filtrées du module Gestion (portefeuilles, sites, PLA, rôles)
 # =====================================================================
 def vue_portefeuilles() -> None:
+    memoriser_filtres("gestion:portefeuilles", ["pf_gest", "pf_frs"])
     with st.expander("🔍 Filtres", expanded=False):
         f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
                           key="pf_gest") or ""
@@ -1383,6 +1053,7 @@ def vue_portefeuilles() -> None:
 
 
 def vue_sites_logistiques() -> None:
+    memoriser_filtres("gestion:sites", ["sl_ent", "sl_adr"])
     with st.expander("🔍 Filtres", expanded=False):
         c1, c2 = st.columns(2)
         tiers_options = [""] + repository.lister_tous_tiers()
@@ -1412,9 +1083,9 @@ def vue_sites_logistiques() -> None:
 
 
 def vue_pla() -> None:
-    st.caption("Protocole logistique d'achat : un protocole par tiers. Le quai du "
-               "PLA pré-remplit automatiquement le champ Quai de l'app Création "
-               f"(défaut « {repository.QUAI_DEFAUT} » pour un tiers sans PLA).")
+    st.caption("Protocole logistique : le quai habituel de chaque tiers. Il est "
+               "proposé d'office à la création d'un BL "
+               f"(« {repository.QUAI_DEFAUT} » pour un tiers sans protocole).")
     vue_referentiel(
         "pla", "PLA",
         config_colonnes={
@@ -1431,10 +1102,10 @@ def vue_pla() -> None:
 
 
 def vue_roles() -> None:
-    st.caption("RBAC strict : rôles applicatifs par utilisateur (email Databricks). "
-               "Un utilisateur sans rôle n'a aucun accès. La matrice des droits "
-               "par vue est portée par le code (bl_core/rbac.py). Le dernier "
-               "ADMIN_METIER ne peut pas être supprimé.")
+    st.caption("Qui a accès à quoi : un rôle par ligne, par adresse e-mail. "
+               "Sans rôle, aucun accès. APPROS : achat · ADV : vente · FINANCE : "
+               "consultation · ADMIN_METIER : tout, y compris cet écran. Le "
+               "dernier ADMIN_METIER ne peut pas être supprimé.")
     vue_referentiel(
         "roles", "Rôles",
         config_colonnes={
@@ -1452,9 +1123,15 @@ def vue_ecarts(sens: str) -> None:
     achat = sens == repository.SENS_ACHAT
     tiers_lib = "Fournisseur" if achat else "Client"
     suffixe = f"ec_{sens.lower()}"
-    st.caption("Rapprochement BL ⇄ DESADV (marqué par le job de synchronisation, "
-               "colonne « DESADV » des vues BL). Ci-dessous, ce qui ne se "
-               "rapproche pas — comparaison insensible à la casse du numéro.")
+    memoriser_filtres(f"ecarts:{sens.lower()}",
+                      [f"per_{suffixe}", f"perso_{suffixe}", f"frs_{suffixe}",
+                       f"gest_{suffixe}"])
+    debut = (SETTINGS.rapprochement_debut_achat if achat
+             else SETTINGS.rapprochement_debut_vente)
+    st.caption("Les numéros sont comparés sans tenir compte des majuscules."
+               + (f" Seuls les avis d'expédition intégrés à partir du "
+                  f"**{debut:%d/%m/%Y}** sont pris en compte (Gestion ▸ Paramètres)."
+                  if debut else ""))
 
     with st.expander("🔍 Filtres", expanded=False):
         # Sans période sélectionnée : tout l'historique (les écarts s'accumulent).
@@ -1505,7 +1182,6 @@ def vue_ecarts(sens: str) -> None:
                              "numero_bl": st.column_config.TextColumn("Numéro de BL"),
                              "nom_fournisseur": st.column_config.TextColumn(tiers_lib),
                              "integrationdate": st.column_config.DateColumn("Intégré le"),
-                             "statut_edi": st.column_config.TextColumn("État EDI"),
                          })
 
 
@@ -1543,174 +1219,6 @@ def vue_qualite_ia() -> None:
                          width="stretch")
         except Exception as e:
             st.caption(f"Journal indisponible : {e}")
-
-
-# =====================================================================
-# VUE « RAPPORTS D'ACTIVITÉ » — catalogue, lecture et génération
-# =====================================================================
-@st.dialog("📄 Rapport d'activité", width="large")
-def dialog_rapport(rapport_id: int):
-    """Ouvre un rapport : analyse rédigée, indicateurs clés, PDF téléchargeable."""
-    rapport = repository.telecharger_rapport(rapport_id)
-    if rapport is None:
-        st.error("Ce rapport n'existe plus.")
-        return
-    st.markdown(f"#### {rapport['libelle']}")
-    st.caption(
-        f"{rapports.LIBELLES_PERIODICITE.get(rapport['periodicite'], rapport['periodicite'])}"
-        f" · du {rapport['periode_debut']:%d/%m/%Y} au {rapport['periode_fin']:%d/%m/%Y}"
-        f" · généré le {rapport['genere_le']:%d/%m/%Y à %H:%M} par {rapport['genere_par']}")
-
-    metriques = rapport.get("metriques") or {}
-    courant = metriques.get("courant") or {}
-    if courant:
-        k = st.columns(4)
-        k[0].metric("BL traités", courant.get("total", 0))
-        k[1].metric("Réceptions", courant.get("receptions", 0))
-        k[2].metric("Taux EDI NOK", f"{courant.get('taux_nok', 0)} %")
-        k[3].metric("Rapprochement", f"{courant.get('taux_rapproches', 0)} %")
-
-    if rapport.get("synthese"):
-        for titre, lignes in rapports.decouper_analyse(rapport["synthese"]):
-            st.markdown(f"**{titre}**")
-            st.markdown("\n".join(f"{ligne}" for ligne in lignes))
-        if not rapport.get("analyse_ia"):
-            st.caption("⚠️ Rapport produit sans analyse du modèle "
-                       "(endpoint non configuré ou indisponible à ce moment-là).")
-
-    st.download_button(
-        "⬇️ Télécharger le PDF", data=rapport["contenu"],
-        file_name=rapports.nom_fichier(rapport["periodicite"],
-                                       rapport["periode_debut"]),
-        mime="application/pdf", type="primary", width="stretch")
-
-
-@st.dialog("🛠️ Générer un rapport")
-def dialog_generer_rapport():
-    """Génération à la demande — utile pour rattraper une période ou
-    régénérer après correction de données."""
-    st.caption("Le rapport de la période **contenant la date choisie** est "
-               "produit puis enregistré. Un rapport existant pour cette même "
-               "période est remplacé.")
-    periodicite = st.selectbox(
-        "Périodicité", options=rapports.PERIODICITES,
-        format_func=lambda p: rapports.LIBELLES_PERIODICITE[p])
-    reference = st.date_input(
-        "Date de référence", value=datetime.date.today() - datetime.timedelta(days=1),
-        max_value=datetime.date.today())
-    debut, fin, libelle = rapports.bornes(periodicite, reference)
-    st.info(f"Période visée : **{libelle}** "
-            f"(du {debut:%d/%m/%Y} au {fin:%d/%m/%Y})")
-    avec_ia = st.toggle("Inclure l'analyse rédigée par le modèle", value=True)
-    if st.button("📝 Générer", type="primary", width="stretch"):
-        rbac.exiger_vue(VUE_RAPPORTS, CTX_RBAC, rbac.MODIFICATION)
-        with st.spinner("Calcul des indicateurs, analyse et mise en page…"):
-            try:
-                resultat = rapports.generer_rapport(
-                    periodicite, reference, utilisateur, avec_ia=avec_ia)
-            except Exception as exc:
-                logger.exception("Génération du rapport %s en échec", periodicite)
-                st.error(f"Génération impossible : {exc}")
-                return
-        ui.set_flash(
-            "toast",
-            f"Rapport « {resultat['libelle']} » généré "
-            f"({resultat['total_bl']} BL, {resultat['taille_octets'] // 1024} Ko)")
-        st.rerun()
-
-
-def vue_rapports() -> None:
-    st.caption("Rapports périodiques d'activité — volumes, qualité EDI, "
-               "rapprochement DESADV et précision de l'IA, "
-               "commentés automatiquement. Générés chaque nuit par le job "
-               "« rapports_activite » ; consultables et téléchargeables ici.")
-
-    barre = st.columns([3, 1])
-    with barre[0]:
-        types_sel = st.pills(
-            "Périodicité", options=rapports.PERIODICITES, selection_mode="multi",
-            format_func=lambda p: rapports.LIBELLES_PERIODICITE[p],
-            default=[], key="rap_periodicites")
-    with barre[1]:
-        if not LECTURE_SEULE and st.button("📝 Générer un rapport",
-                                           width="stretch", type="primary"):
-            dialog_generer_rapport()
-    dmin, dmax, _sel = filtre_periode("rap", libelle="Période couverte", defaut=())
-
-    try:
-        df = repository.lister_rapports(
-            periodicites=list(types_sel) or None, date_min=dmin, date_max=dmax)
-    except Exception as e:
-        st.error(f"Erreur de lecture : {e} (migration V004 exécutée ?)")
-        st.stop()
-
-    if df is None or df.empty:
-        st.info("Aucun rapport pour ces critères. Le job quotidien produit le "
-                "rapport de la veille, et ceux des périodes qui viennent de se "
-                "clore (semaine, mois, trimestre, année).")
-        return
-
-    k = st.columns(4)
-    k[0].metric("Rapports disponibles", len(df))
-    k[1].metric("Avec analyse IA",
-                int(df["analyse_ia"].fillna(False).astype(bool).sum()))
-    k[2].metric("Plus récent", f"{df['periode_debut'].max():%d/%m/%Y}")
-    k[3].metric("Volume stocké", f"{int(df['taille_octets'].sum()) // 1024} Ko")
-
-    affichage = df.assign(
-        periodicite=df["periodicite"].map(rapports.LIBELLES_PERIODICITE),
-        taille_ko=(df["taille_octets"] // 1024).astype(int),
-    )
-    cle_grille = "grille_rapports"
-    selection = st.dataframe(
-        affichage[["libelle", "periodicite", "periode_debut", "periode_fin",
-                   "analyse_ia", "taille_ko", "genere_le", "genere_par"]],
-        hide_index=True, width="stretch", height=430,
-        on_select="rerun", selection_mode="single-row", key=cle_grille,
-        column_config={
-            "libelle": st.column_config.TextColumn("Rapport", width="large"),
-            "periodicite": st.column_config.TextColumn("Périodicité"),
-            "periode_debut": st.column_config.DateColumn("Début", format="DD/MM/YYYY"),
-            "periode_fin": st.column_config.DateColumn("Fin", format="DD/MM/YYYY"),
-            "analyse_ia": st.column_config.CheckboxColumn("Analyse IA"),
-            "taille_ko": st.column_config.NumberColumn("Taille (Ko)"),
-            "genere_le": st.column_config.DatetimeColumn("Généré le",
-                                                         format="DD/MM/YYYY HH:mm"),
-            "genere_par": st.column_config.TextColumn("Par"),
-        })
-
-    lignes = (selection.selection.rows if selection and selection.selection else [])
-    if not lignes:
-        st.caption("Sélectionnez une ligne pour ouvrir le rapport ou le télécharger.")
-        return
-
-    rapport = df.iloc[lignes[0]]
-    actions = st.columns([2, 2, 2, 4])
-    if actions[0].button("📖 Ouvrir", width="stretch", type="primary"):
-        dialog_rapport(int(rapport["id"]))
-    # Le PDF n'est chargé que si l'utilisateur demande explicitement le
-    # téléchargement : la grille reste légère même avec des centaines de rapports.
-    if actions[1].button("⬇️ Préparer le PDF", width="stretch"):
-        st.session_state.rap_telecharger = int(rapport["id"])
-    if not LECTURE_SEULE and actions[2].button("🔄 Regénérer", width="stretch",
-                                               help="Recalcule ce rapport sur "
-                                                    "les données actuelles."):
-        rbac.exiger_vue(VUE_RAPPORTS, CTX_RBAC, rbac.MODIFICATION)
-        with st.spinner("Regénération…"):
-            rapports.generer_rapport(rapport["periodicite"],
-                                     rapport["periode_debut"], utilisateur)
-        ui.set_flash("toast", f"Rapport « {rapport['libelle']} » regénéré")
-        st.rerun()
-
-    if st.session_state.get("rap_telecharger") == int(rapport["id"]):
-        contenu = repository.telecharger_rapport(int(rapport["id"]))
-        if contenu:
-            st.download_button(
-                f"⬇️ {rapports.nom_fichier(rapport['periodicite'], rapport['periode_debut'])}",
-                data=contenu["contenu"],
-                file_name=rapports.nom_fichier(rapport["periodicite"],
-                                               rapport["periode_debut"]),
-                mime="application/pdf", width="stretch")
 
 
 # =====================================================================
@@ -1768,6 +1276,17 @@ def dialog_ecarter_scan(scan_id: int, nom_fichier: str):
         st.rerun()
 
 
+# Ce que la lecture automatique a réussi à reconnaître, en clair.
+INDICES_LECTURE = {"desadv": "Avis d'expédition trouvé",
+                   "code": "Code tiers reconnu",
+                   "nom": "Nom du tiers reconnu",
+                   "aucun": "Rien de sûr"}
+ETAPES_VALIDATION = {1: "Choisir un scan", 2: "Vérifier et corriger",
+                     3: "Créer le BL"}
+ETAPES_DECOUPAGE = {1: "Choisir un scan", 2: "Placer les coupes",
+                    3: "Confirmer le découpage"}
+
+
 def vue_validation_scans(sens: str) -> None:
     est_vente = sens == repository.SENS_VENTE
     type_operation = (repository.TYPE_EXPEDITION if est_vente
@@ -1790,23 +1309,50 @@ def vue_validation_scans(sens: str) -> None:
     # File d'attente
     # -----------------------------------------------------------------
     if not ouvert:
-        st.caption(
-            "Scans que le pipeline n'a pas pu rapprocher avec certitude. Les "
-            "champs sont pré-remplis par l'IA : corrigez ce qui doit l'être, "
-            "puis créez le BL. Les scans rapprochés avec un avis d'expédition "
-            f"sont déjà devenus des BL, visibles dans « BL "
-            f"{'expédition' if est_vente else 'réception'} ». Un scan de "
-            "plusieurs bordereaux dont le découpage est douteux apparaît ici "
-            "comme « Lot à découper ».")
-        if st.button("🔄 Actualiser", key=f"maj_scans_{sens}"):
+        ui.afficher_etapes(1, ETAPES_VALIDATION)
+        # Ce qui n'a pas encore été analysé n'est pas encore « à valider » :
+        # le dire évite de chercher un scan qui arrive dans quelques minutes.
+        en_attente = (FILE.get((sens, repository.STATUT_SCAN_RECU), 0)
+                      + FILE.get((sens, repository.STATUT_SCAN_EN_ANALYSE), 0))
+        barre = st.columns([5, 2, 1.3])
+        if en_attente:
+            barre[0].info(
+                f"⏳ **{en_attente} scan(s) en attente d'analyse automatique.** "
+                "Ils apparaîtront ici, ou deviendront directement des BL, au "
+                "prochain passage du pipeline (10 minutes au plus).")
+            if PEUT_LANCER_PIPELINE and barre[1].button(
+                    "🤖 Analyser maintenant", key=f"analyser_{sens}",
+                    width="stretch", type="primary"):
+                with st.status("Analyse des scans en attente…", expanded=True) as etat:
+                    try:
+                        bilan = pipeline.analyser_la_file(progression=etat.write)
+                    except Exception as exc:
+                        etat.update(label="Analyse impossible", state="error")
+                        st.error(str(exc))
+                        st.stop()
+                repository.compteurs_file.clear()
+                ui.set_flash(
+                    "success",
+                    f"Analyse terminée : {bilan['crees_auto']} BL créé(s) "
+                    f"automatiquement, {bilan['a_valider']} à valider"
+                    + (f", {bilan['erreurs']} en erreur" if bilan["erreurs"] else "")
+                    + ".")
+                st.rerun()
+        if barre[2].button("🔄 Actualiser", key=f"maj_scans_{sens}", width="stretch"):
+            repository.compteurs_file.clear()
             st.rerun()
         if df is None or df.empty:
-            st.success("✅ Aucun scan en attente de validation.")
+            st.success(
+                "✅ **Rien à valider.** Les scans lus sans ambiguïté sont déjà "
+                f"des BL, visibles dans « BL {'expédition' if est_vente else 'réception'} ».")
             return
-        st.metric("Scans à valider", len(df))
+        df = df.reset_index(drop=True)
         df = df.assign(
             nature=[_nature_scan(ligne) for _, ligne in df.iterrows()],
-            confiance=df["confiance"].fillna("").astype(str))
+            confiance=df["confiance"].map(
+                lambda c: INDICES_LECTURE.get(c if isinstance(c, str) else "", "")),
+            motif_validation=df["motif_validation"].fillna(""),
+            verrouille_par=df["verrouille_par"].fillna(""))
         selection = st.dataframe(
             df[["recu_le", "nature", "nom_fichier", "nb_pages", "confiance",
                 "motif_validation", "verrouille_par"]],
@@ -1819,15 +1365,19 @@ def vue_validation_scans(sens: str) -> None:
                 "nature": st.column_config.TextColumn("À faire"),
                 "nom_fichier": st.column_config.TextColumn("Fichier", width="medium"),
                 "nb_pages": st.column_config.NumberColumn("Pages"),
-                "confiance": st.column_config.TextColumn("Confiance"),
+                "confiance": st.column_config.TextColumn(
+                    "Ce qui a été reconnu", width="medium"),
                 "motif_validation": st.column_config.TextColumn(
                     "Pourquoi une validation", width="large"),
-                "verrouille_par": st.column_config.TextColumn("Pris par"),
+                "verrouille_par": st.column_config.TextColumn(
+                    "En cours chez", help="Un collègue a déjà ouvert ce scan."),
             })
         lignes = (selection.selection.rows
                   if selection and selection.selection else [])
         if not lignes:
-            st.caption("Sélectionnez une ligne pour ouvrir le scan.")
+            st.caption("👆 Sélectionnez une ligne, puis « Prendre en charge » "
+                       "(un bordereau) ou « Découper le lot » (une pile de "
+                       "plusieurs bordereaux).")
             return
         scan = df.iloc[lignes[0]]
         actions = st.columns([2, 2, 4])
@@ -1870,6 +1420,7 @@ def vue_validation_scans(sens: str) -> None:
     id_lot = detail.get("id_parent")
     id_lot = None if id_lot is None or pd.isna(id_lot) else int(id_lot)
 
+    ui.afficher_etapes(2, ETAPES_VALIDATION)
     gauche, droite = st.columns([1, 2.3], gap="medium")
 
     with gauche:
@@ -1887,8 +1438,12 @@ def vue_validation_scans(sens: str) -> None:
         if infos.get("ecart_tiers"):
             st.info(f"ℹ️ {infos['ecart_tiers']}")
 
-        if st.button("🔄 Relancer l'analyse IA", width="stretch",
-                     help="Utile après avoir corrigé le référentiel des tiers."):
+        if st.button("🔄 Relancer la lecture automatique", width="stretch",
+                     disabled=LECTURE_SEULE,
+                     help="Relit ce bordereau et remplit de nouveau les champs. "
+                          "Utile après avoir corrigé le référentiel des tiers. "
+                          "Pour un bordereau issu d'un lot mal découpé, utilisez "
+                          "« Revoir le découpage du lot » en bas de l'écran."):
             with st.spinner("Analyse des pages du bordereau…"):
                 try:
                     frais = extraction.extraire_infos_bl(
@@ -1903,6 +1458,9 @@ def vue_validation_scans(sens: str) -> None:
                 else:
                     st.rerun()
 
+        st.markdown("##### Informations du BL")
+        st.caption("Pré-remplies par la lecture automatique : vérifiez-les sur "
+                   "les pages, à droite. Les champs marqués * sont obligatoires.")
         numero = st.text_input("Numéro du BL *", max_chars=60,
                                value=str(infos.get("numero_bl") or ""),
                                key=f"scan_num_{ouvert}")
@@ -1913,19 +1471,18 @@ def vue_validation_scans(sens: str) -> None:
             _parse_date_scan(infos.get("date")) or detail["recu_le"].date()
         date_bl = st.date_input(
             "Date d'expédition *" if est_vente else "Date de réception *",
-            value=date_defaut, key=f"scan_date_{ouvert}")
+            value=date_defaut, key=f"scan_date_{ouvert}", format="DD/MM/YYYY")
 
         reconnu, fiabilite = extraction.rapprocher_tiers(
             infos.get("code_tiers"), infos.get("tiers"), tous_tiers)
-        filtre = st.text_input("Filtrer la liste", value="",
-                               key=f"scan_filtre_{ouvert}",
-                               placeholder="Tapez quelques lettres pour filtrer…")
-        options = ([t for t in tous_tiers if filtre.strip().lower() in t.lower()]
-                   if filtre.strip() else tous_tiers)
+        options = tous_tiers
         index_tiers = options.index(reconnu) if reconnu in options else None
-        fournisseur = st.selectbox(f"{tiers_libelle} *", options=options,
-                                   index=index_tiers, placeholder="Choisir…",
-                                   key=f"scan_tiers_{ouvert}")
+        fournisseur = st.selectbox(
+            f"{tiers_libelle} *", options=options, index=index_tiers,
+            placeholder="Tapez quelques lettres pour chercher…",
+            key=f"scan_tiers_{ouvert}",
+            help="Cliquez dans la liste et tapez un code ou un nom : elle se "
+                 "réduit à ce qui correspond.")
         detecte = " / ".join(x for x in (infos.get("code_tiers"),
                                         infos.get("tiers")) if x)
         if detecte:
@@ -1953,17 +1510,6 @@ def vue_validation_scans(sens: str) -> None:
         if quai_pla:
             st.caption(f"📋 Quai du protocole logistique (PLA) : {quai_pla}")
 
-        if type_operation == repository.TYPE_RECEPTION:
-            defaut_nok = str(infos.get("statut_bl") or "1") == "0"
-            choix = st.radio("État de réception *", ["OK", "EDI NOK"],
-                             index=1 if defaut_nok else 0, horizontal=True,
-                             key=f"scan_statut_{ouvert}")
-            statut_bl = (repository.STATUT_EDI_NOK if choix == "EDI NOK"
-                         else repository.STATUT_OK)
-            if infos.get("statut"):
-                st.caption(f"🔎 détecté (manuscrit) : « {infos['statut']} »")
-        else:
-            statut_bl = repository.STATUT_OK
         commentaire = st.text_area("Commentaire (facultatif)", max_chars=1000,
                                    value=str(infos.get("commentaire") or ""),
                                    key=f"scan_comm_{ouvert}")
@@ -1982,6 +1528,41 @@ def vue_validation_scans(sens: str) -> None:
         lambda num: repository.numero_bl_disponible(num, type_operation))
     if anomalie:
         st.error(f"⛔ {anomalie}")
+    # Le numéro existe déjà : c'est souvent un bordereau coupé en deux, dont
+    # la première moitié a déjà donné un BL. On propose d'y joindre ces pages.
+    existant = None
+    if anomalie and numero.strip():
+        try:
+            existant = repository.bl_existant(numero.strip(), type_operation)
+        except Exception:
+            existant = None
+    if existant and not existant["est_supprime"]:
+        with st.container(border=True):
+            st.markdown(
+                f"**Ces pages appartiennent au BL « {existant['numero_bl']} » ?** "
+                f"Il existe déjà ({existant['nom_fournisseur'] or 'tiers inconnu'}, "
+                f"{existant['nb_pages']} page(s)). Vous pouvez y ajouter les "
+                f"{len(pages)} page(s) de ce scan, à la suite.")
+            if st.button(f"➕ Ajouter ces pages au BL « {existant['numero_bl']} »",
+                         key=f"joindre_{ouvert}", disabled=LECTURE_SEULE):
+                rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
+                try:
+                    ajoutees = repository.ajouter_pages_au_bl(
+                        ouvert, existant["id_bl"], pages, utilisateur)
+                except Exception as exc:
+                    st.error(f"Ajout impossible : {exc}")
+                else:
+                    repository.compteurs_file.clear()
+                    st.session_state.pop("scan_ouvert", None)
+                    st.session_state.pop("scan_pages_cache", None)
+                    ui.set_flash("success",
+                                 f"{ajoutees} page(s) ajoutée(s) au BL "
+                                 f"« {existant['numero_bl']} ».")
+                    st.rerun()
+    elif existant:
+        st.caption(f"Le BL « {existant['numero_bl']} » existe mais il est "
+                   "supprimé : restaurez-le depuis la vue BL (filtre « Inclure "
+                   "les BL supprimés ») pour y ajouter ces pages.")
 
     actions = st.columns([2, 1.6, 1.6, 3])
     if actions[0].button("✅ Créer le BL", type="primary", width="stretch",
@@ -1991,7 +1572,7 @@ def vue_validation_scans(sens: str) -> None:
         try:
             repository.creer_bl_depuis_scan(
                 id_bl=id_bl, numero_bl=numero.strip(),
-                nom_fournisseur=fournisseur, statut_bl=statut_bl,
+                nom_fournisseur=fournisseur,
                 type_operation=type_operation, utilisateur=utilisateur,
                 pages=pages, origine="SCAN_VALIDE", date_reception=date_bl,
                 quai_reception=quai, comment_bl=commentaire.strip(),
@@ -2002,9 +1583,13 @@ def vue_validation_scans(sens: str) -> None:
             repository.cloturer_scan(
                 ouvert, repository.STATUT_SCAN_VALIDE, id_bl=id_bl,
                 traite_par=utilisateur, extraction_json=infos)
+            repository.compteurs_file.clear()
             st.session_state.pop("scan_ouvert", None)
             st.session_state.pop("scan_pages_cache", None)
-            ui.set_flash("toast", f"BL {numero.strip()} créé")
+            ui.set_flash(
+                "success",
+                f"✅ BL « {numero.strip()} » créé avec {len(pages)} page(s). Il est "
+                f"visible dans « BL {'expédition' if est_vente else 'réception'} ».")
             st.rerun()
     if actions[1].button("🗑️ Écarter", width="stretch"):
         dialog_ecarter_scan(ouvert, detail["nom_fichier"])
@@ -2017,16 +1602,11 @@ def vue_validation_scans(sens: str) -> None:
     if id_lot is not None and actions[3].button(
             "✂️ Revoir le découpage du lot", disabled=LECTURE_SEULE,
             help="Ce bordereau contient une page d'un autre BL, ou il lui en "
-                 "manque une ? Rouvre le lot entier pour déplacer les coupes. "
-                 "Possible tant qu'aucun BL n'a été créé à partir du lot."):
-        rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
-        refus = repository.rouvrir_decoupage(id_lot, utilisateur)
-        if refus:
-            st.warning(refus)
-        else:
-            st.session_state.scan_ouvert = id_lot
-            st.session_state.pop("scan_pages_cache", None)
-            st.rerun()
+                 "manque une ? Rouvre le lot entier pour déplacer les coupes ou "
+                 "relancer la lecture automatique. Si des BL ont déjà été créés "
+                 "à partir du lot, une confirmation vous est demandée avant "
+                 "leur suppression."):
+        demander_reouverture_lot(id_lot, vue)
 
 
 # ---------------------------------------------------------------------
@@ -2081,6 +1661,7 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
     groupe_de = {page: rang for rang, segment in enumerate(decoupage.segments)
                  for page in segment.pages}
 
+    ui.afficher_etapes(2, ETAPES_DECOUPAGE)
     st.markdown(f"#### Lot « {detail['nom_fichier']} » · {len(pages)} pages")
     st.caption(f"Reçu le {detail['recu_le']:%d/%m/%Y à %H:%M} de "
                f"{detail['expediteur'] or '—'}. Ce scan contient plusieurs "
@@ -2090,6 +1671,25 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
     if detail.get("motif_validation"):
         st.warning(f"**Pourquoi cette confirmation :** "
                    f"{detail['motif_validation']}")
+    if st.button("🔄 Relancer la lecture automatique du lot",
+                 key=f"dec_relire_{scan_id}", disabled=LECTURE_SEULE,
+                 help="Fait relire chaque page par le modèle et propose un "
+                      "nouveau découpage. Vos coupes en cours sont remplacées "
+                      "par cette nouvelle proposition."):
+        rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
+        with st.status(f"Lecture des {len(pages)} pages…", expanded=True) as avancement:
+            try:
+                pipeline.reanalyser_lot(detail, progression=avancement.write)
+            except Exception as exc:
+                avancement.update(label="Lecture impossible", state="error")
+                st.error(str(exc))
+                st.stop()
+        # La relance libère le verrou : on le reprend pour rester sur le lot.
+        repository.verrouiller_scan(scan_id, utilisateur, SETTINGS.scan_verrou_minutes)
+        st.session_state.pop("decoupage_etat", None)
+        ui.set_flash("success", "Nouvelle proposition de découpage : vérifiez "
+                                "les coupes, puis confirmez.")
+        st.rerun()
 
     for debut_ligne in range(0, len(pages), _PAGES_PAR_LIGNE):
         colonnes = st.columns(_PAGES_PAR_LIGNE)
@@ -2156,9 +1756,15 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
             st.session_state.pop("scan_ouvert", None)
             st.session_state.pop("scan_pages_cache", None)
             st.session_state.pop("decoupage_etat", None)
+            repository.compteurs_file.clear()
             ui.set_flash(
-                "toast", f"Lot découpé en {len(charges)} bordereau(x) : analyse "
-                         "au prochain passage du pipeline (10 minutes environ)")
+                "success",
+                f"✂️ Lot découpé en {len(charges)} bordereau(x). Chacun va être "
+                "lu automatiquement : il deviendra un BL, ou reviendra dans "
+                "cette file s'il faut le valider."
+                + (" Cliquez sur « Analyser maintenant » pour ne pas attendre."
+                   if PEUT_LANCER_PIPELINE else
+                   " Cela prend 10 minutes au plus."))
             st.rerun()
     if actions[1].button("↩️ Revenir à la proposition", width="stretch"):
         etat["essai"] = essai + 1
@@ -2242,25 +1848,111 @@ def _lot_scan(ligne) -> str:
     return ""
 
 
-def vue_scans_recus() -> None:
-    st.caption("Journal du pipeline : chaque PDF reçu du copieur, son analyse "
-               "et son issue. Sert au diagnostic — les scans à traiter sont "
-               "dans « Scans à valider » de chaque module.")
+STATUTS_SCAN = ["RECU", "EN_ANALYSE", "A_VALIDER", "A_DECOUPER", "TRAITE_AUTO",
+                "VALIDE", "DECOUPE", "REJETE", "ERREUR"]
 
-    barre = st.columns([3, 1.4])
-    with barre[0]:
+
+def _vue_validation_du_sens(sens: str) -> str:
+    return ("Scans à valider (vente)" if sens == repository.SENS_VENTE
+            else "Scans à valider (achat)")
+
+
+def bloc_lancement_pipeline() -> None:
+    """Lancer à la demande ce que font les jobs planifiés : relever la boîte
+    de scan, puis analyser la file. Réservé aux administrateurs métier et aux
+    opérateurs désignés."""
+    en_attente = sum(n for (_, statut), n in FILE.items()
+                     if statut == repository.STATUT_SCAN_RECU)
+    with st.container(border=True):
+        st.markdown("##### ▶️ Lancer le pipeline maintenant")
+        st.caption("Sans attendre le prochain passage automatique. C'est le même "
+                   "traitement que les jobs planifiés, avec les réglages de "
+                   "Gestion ▸ Paramètres.")
+        c1, c2 = st.columns(2)
+        relever = c1.button("📬 Relever la boîte de scan", width="stretch",
+                            key="pipeline_relever",
+                            help="Récupère les nouveaux scans envoyés par le copieur.")
+        analyser = c2.button(
+            f"🤖 Analyser les scans en attente ({en_attente})", width="stretch",
+            key="pipeline_analyser", type="primary" if en_attente else "secondary",
+            help="Découpe, lit et rapproche chaque scan : création du BL, ou "
+                 "envoi en validation.")
+        if relever:
+            with st.status("Relève de la boîte de scan…", expanded=True) as etat:
+                try:
+                    secret = pipeline.lire_secret_boite()
+                    resultat = pipeline.relever_boite(secret, progression=etat.write)
+                except Exception as exc:
+                    etat.update(label="Relève impossible", state="error")
+                    st.error(str(exc))
+                    return
+                etat.update(label="Relève terminée", state="complete")
+            repository.compteurs_file.clear()
+            st.session_state["pipeline_bilan"] = ("releve", resultat)
+            st.rerun()
+        if analyser:
+            with st.status("Analyse des scans en attente…", expanded=True) as etat:
+                try:
+                    resultat = pipeline.analyser_la_file(progression=etat.write)
+                except Exception as exc:
+                    etat.update(label="Analyse impossible", state="error")
+                    st.error(f"{exc} (migrations V001 à V003 exécutées ?)")
+                    return
+                etat.update(label="Analyse terminée", state="complete")
+            repository.compteurs_file.clear()
+            st.session_state["pipeline_bilan"] = ("analyse", resultat)
+            st.rerun()
+
+    bilan = st.session_state.get("pipeline_bilan")
+    if bilan:
+        nature, r = bilan
+        if nature == "releve":
+            texte = (f"**Relève terminée** — {r['messages']} message(s) lu(s), "
+                     f"**{r['scans']} scan(s) ajouté(s) à la file**"
+                     + (f", {r['doublons']} déjà connu(s)" if r["doublons"] else "")
+                     + (f", {r['rejetes'] + r['sans_piece_jointe']} écarté(s)"
+                        if r["rejetes"] or r["sans_piece_jointe"] else "") + ".")
+            (st.success if r["scans"] else st.info)(texte)
+            for motif in r.get("motifs_rejet", [])[:10]:
+                st.caption(f"• Écarté — {motif}")
+        else:
+            if not r["scans"]:
+                st.info("**Analyse terminée** — aucun scan n'attendait.")
+            else:
+                texte = (f"**Analyse terminée** — {r['scans']} scan(s) traité(s) : "
+                         f"{r['crees_auto']} BL créé(s) automatiquement, "
+                         f"{r['a_valider']} à valider"
+                         + (f", {r['lots_decoupes']} lot(s) découpé(s)"
+                            if r["lots_decoupes"] else "")
+                         + (f", {r['lots_a_decouper']} lot(s) à découper"
+                            if r["lots_a_decouper"] else "")
+                         + (f", **{r['erreurs']} en erreur**" if r["erreurs"] else "")
+                         + ".")
+                (st.warning if r["erreurs"] else st.success)(texte)
+        if st.button("Masquer ce bilan", key="pipeline_bilan_masquer"):
+            st.session_state.pop("pipeline_bilan", None)
+            st.rerun()
+
+
+def vue_scans_recus() -> None:
+    memoriser_filtres("scans_recus", ["scans_statuts", "per_scans", "perso_scans"])
+    if PEUT_LANCER_PIPELINE:
+        bloc_lancement_pipeline()
+
+    with st.expander("🔍 Filtres", expanded=False):
         statuts = st.pills(
-            "Statut", options=["RECU", "EN_ANALYSE", "TRAITE_AUTO", "A_VALIDER",
-                               "VALIDE", "REJETE", "ERREUR", "A_DECOUPER",
-                               "DECOUPE"],
-            selection_mode="multi", default=[], key="scans_statuts")
-    with barre[1]:
-        if not LECTURE_SEULE and st.button("📄 Dépôt manuel", width="stretch"):
-            dialog_depot_manuel()
-    dmin, dmax, _sel = filtre_periode("scans", libelle="Reçus", defaut=())
+            "Où en est le scan", options=STATUTS_SCAN, selection_mode="multi",
+            default=[], key="scans_statuts",
+            format_func=repository.libelle_statut_scan)
+        dmin, dmax, sel_per = filtre_periode("scans", libelle="Reçu", defaut=())
+    chips = chips_periode("scans", sel_per)
+    for statut_choisi in statuts or []:
+        chips.append((repository.libelle_statut_scan(statut_choisi), "scans_statuts",
+                      [s for s in statuts if s != statut_choisi]))
+    afficher_chips(chips, "scans", cles_effacer=["scans_statuts", "per_scans"])
 
     try:
-        df = repository.lister_scans(statuts=list(statuts) or None,
+        df = repository.lister_scans(statuts=list(statuts or []) or None,
                                      date_min=dmin, date_max=dmax)
         depuis = dmin or datetime.date.today() - datetime.timedelta(days=30)
         compteurs = repository.stats_scans(depuis)
@@ -2307,13 +1999,21 @@ def vue_scans_recus() -> None:
 
     if df is None or df.empty:
         st.info("Aucun scan pour ces critères.")
+        if not LECTURE_SEULE and st.button("📄 Déposer un PDF à la main",
+                                           key="depot_manuel_aucun"):
+            dialog_depot_manuel()
         return
-    df = df.assign(lot=[_lot_scan(ligne) for _, ligne in df.iterrows()])
+    df = df.reset_index(drop=True)
+    df = df.assign(lot=[_lot_scan(ligne) for _, ligne in df.iterrows()],
+                   etat=df["statut"].map(repository.libelle_statut_scan),
+                   sens=df["sens"].map({"ACHAT": "Achat", "VENTE": "Vente"}))
+    for colonne in ("motif_validation", "erreur", "traite_par", "expediteur"):
+        df[colonne] = df[colonne].fillna("")
     selection = st.dataframe(
-        df[["recu_le", "sens", "nom_fichier", "lot", "nb_pages", "statut",
-            "confiance", "motif_validation", "expediteur", "traite_le",
-            "traite_par", "tentatives", "erreur"]],
-        hide_index=True, width="stretch", height=460,
+        df[["recu_le", "sens", "nom_fichier", "lot", "nb_pages", "etat",
+            "motif_validation", "erreur", "expediteur", "traite_le",
+            "traite_par", "tentatives"]],
+        hide_index=True, width="stretch", height=min(460, 60 + 36 * len(df)),
         on_select="rerun", selection_mode="single-row", key="grille_scans_recus",
         column_config={
             "recu_le": st.column_config.DatetimeColumn(
@@ -2324,23 +2024,147 @@ def vue_scans_recus() -> None:
                 "Lot", help="Scan de plusieurs bordereaux, ou bordereau issu "
                             "d'un tel scan (pages concernées)."),
             "nb_pages": st.column_config.NumberColumn("Pages"),
-            "statut": st.column_config.TextColumn("Statut"),
-            "confiance": st.column_config.TextColumn("Confiance"),
+            "etat": st.column_config.TextColumn("Où il en est", width="medium"),
             "motif_validation": st.column_config.TextColumn("Motif", width="large"),
+            "erreur": st.column_config.TextColumn("Erreur", width="medium"),
             "expediteur": st.column_config.TextColumn("Expéditeur"),
             "traite_le": st.column_config.DatetimeColumn(
                 "Traité le", format="DD/MM/YYYY HH:mm"),
             "traite_par": st.column_config.TextColumn("Par"),
             "tentatives": st.column_config.NumberColumn("Essais"),
-            "erreur": st.column_config.TextColumn("Erreur", width="medium"),
         })
     lignes = selection.selection.rows if selection and selection.selection else []
     if not lignes or lignes[0] >= len(df):
-        st.caption("Sélectionnez une ligne pour voir les pages du scan.")
+        st.caption("👆 Sélectionnez une ligne pour voir les pages du scan et les "
+                   "actions possibles.")
+        if not LECTURE_SEULE and st.button("📄 Déposer un PDF à la main",
+                                           key="depot_manuel_vide",
+                                           help="Si le copieur est indisponible."):
+            dialog_depot_manuel()
         return
     scan = df.iloc[lignes[0]]
-    if st.button("👁️ Voir le scan", type="primary", key="voir_scan_recu"):
-        dialog_voir_scan(int(scan["id"]))
+    scan_id, statut_scan = int(scan["id"]), scan["statut"]
+    vue_sens = _vue_validation_du_sens(
+        repository.SENS_VENTE if scan["sens"] == "Vente" else repository.SENS_ACHAT)
+    peut_valider = rbac.niveau_vue(vue_sens, CTX_RBAC) == rbac.MODIFICATION
+    actions = st.columns([1.5, 2, 2.2, 3])
+    if actions[0].button("👁️ Voir le scan", type="primary", key="voir_scan_recu",
+                         width="stretch"):
+        dialog_voir_scan(scan_id)
+    if not LECTURE_SEULE and actions[3].button(
+            "📄 Déposer un PDF à la main", key="depot_manuel", width="stretch",
+            help="Si le copieur est indisponible."):
+        dialog_depot_manuel()
+    if statut_scan in (repository.STATUT_SCAN_A_VALIDER,
+                       repository.STATUT_SCAN_A_DECOUPER) and peut_valider:
+        if actions[1].button("➡️ Aller le traiter", key="aller_scan_recu",
+                             width="stretch"):
+            if repository.verrouiller_scan(scan_id, utilisateur,
+                                           SETTINGS.scan_verrou_minutes):
+                st.session_state.scan_ouvert = scan_id
+                st.session_state.pop("scan_pages_cache", None)
+                st.session_state.nav_vue = vue_sens
+                st.session_state.pop("_filtres_restaures", None)
+                st.rerun()
+            st.warning(f"Ce scan est déjà pris en charge par "
+                       f"{scan['verrouille_par']}.")
+    if statut_scan == repository.STATUT_SCAN_DECOUPE and peut_valider:
+        if actions[1].button("✂️ Revoir le découpage", key="rouvrir_scan_recu",
+                             width="stretch",
+                             help="Rouvre le lot pour déplacer les coupes, ou "
+                                  "relancer la lecture automatique."):
+            demander_reouverture_lot(scan_id, vue_sens)
+    if statut_scan in (repository.STATUT_SCAN_ERREUR, repository.STATUT_SCAN_REJETE) \
+            and (PEUT_LANCER_PIPELINE or peut_valider):
+        if actions[1].button("🔁 Remettre dans la file", key="rejouer_scan_recu",
+                             width="stretch",
+                             help="Le scan sera analysé de nouveau au prochain "
+                                  "passage du pipeline."):
+            if repository.remettre_en_file(scan_id, utilisateur):
+                ui.set_flash("success", f"« {scan['nom_fichier']} » est de nouveau "
+                                        "en attente d'analyse.")
+                _vider_grille("grille_scans_recus")
+                st.rerun()
+            st.warning("Ce scan ne peut pas être rejoué (PDF purgé, ou BL déjà "
+                       "créé).")
+
+
+# ---------------------------------------------------------------------
+# Rouvrir un lot découpé — y compris quand des BL en sont déjà sortis
+# ---------------------------------------------------------------------
+def _rouvrir_lot(id_lot: int, vue_cible: str, supprimer_bl: bool) -> str:
+    """Rouvre le lot et y conduit l'utilisateur. Renvoie le refus éventuel."""
+    refus = repository.rouvrir_decoupage(id_lot, utilisateur,
+                                         supprimer_bl=supprimer_bl)
+    if refus:
+        return refus
+    repository.compteurs_file.clear()
+    st.session_state.scan_ouvert = id_lot
+    st.session_state.pop("scan_pages_cache", None)
+    st.session_state.pop("decoupage_etat", None)
+    st.session_state.nav_vue = vue_cible
+    st.session_state.pop("_filtres_restaures", None)
+    return ""
+
+
+@st.dialog("✂️ Revoir le découpage du lot", width="medium")
+def dialog_rouvrir_lot(id_lot: int, vue_cible: str):
+    rbac.exiger_vue(vue_cible, CTX_RBAC, rbac.MODIFICATION)
+    bls = repository.bl_issus_du_lot(id_lot)
+    un_seul = len(bls) == 1
+    st.warning(
+        (f"**1 BL a déjà été créé à partir de ce lot.** Pour refaire le "
+         "découpage, il sera **supprimé définitivement**, puis recréé "
+         if un_seul else
+         f"**{len(bls)} BL ont déjà été créés à partir de ce lot.** Pour refaire "
+         "le découpage, ils seront **supprimés définitivement**, puis recréés ")
+        + "à partir du nouveau découpage.")
+    st.dataframe(
+        bls.assign(retouche=bls["modifie_par"].fillna(""))[
+            ["numero_bl", "nom_fournisseur", "origine", "retouche"]],
+        hide_index=True, width="stretch",
+        column_config={
+            "numero_bl": st.column_config.TextColumn("Numéro de BL"),
+            "nom_fournisseur": st.column_config.TextColumn("Tiers"),
+            "origine": st.column_config.TextColumn("Créé par"),
+            "retouche": st.column_config.TextColumn("Modifié à la main par"),
+        })
+    st.caption("Les pages ne sont pas perdues : elles restent dans le scan "
+               "d'origine. Un BL modifié à la main depuis sa création n'est "
+               "jamais supprimé automatiquement.")
+    accord = st.checkbox("Je confirme la suppression définitive de "
+                         + ("ce BL" if un_seul else "ces BL"),
+                         key=f"rouvrir_accord_{id_lot}")
+    c1, c2 = st.columns(2)
+    if c1.button("✂️ Supprimer et redécouper", type="primary",
+                 width="stretch", disabled=not accord):
+        refus = _rouvrir_lot(id_lot, vue_cible, supprimer_bl=True)
+        if refus:
+            st.error(refus)
+        else:
+            ui.set_flash("success", f"Lot rouvert : {len(bls)} BL supprimé(s). "
+                                    "Placez les coupes, puis confirmez.")
+            st.rerun()
+    if c2.button("Annuler", width="stretch"):
+        st.rerun()
+
+
+def demander_reouverture_lot(id_lot: int, vue_cible: str) -> None:
+    """Rouvre directement un lot sans BL ; demande confirmation sinon."""
+    rbac.exiger_vue(vue_cible, CTX_RBAC, rbac.MODIFICATION)
+    try:
+        bls = repository.bl_issus_du_lot(id_lot)
+    except Exception as exc:
+        st.error(f"Lecture du lot impossible : {exc}")
+        return
+    if not bls.empty:
+        dialog_rouvrir_lot(id_lot, vue_cible)
+        return
+    refus = _rouvrir_lot(id_lot, vue_cible, supprimer_bl=False)
+    if refus:
+        st.warning(refus)
+    else:
+        st.rerun()
 
 
 @st.dialog("📄 Scan reçu", width="large")
@@ -2361,13 +2185,26 @@ def dialog_voir_scan(scan_id: int) -> None:
     recu_txt = f"{recu:%d/%m/%Y à %H:%M}" if hasattr(recu, "strftime") else "—"
     st.markdown(
         f"**{scan.get('nom_fichier') or 'scan.pdf'}** · reçu le {recu_txt} · "
-        f"statut **{scan.get('statut')}**"
+        f"{repository.libelle_statut_scan(scan.get('statut'))}"
         + (" · scan de plusieurs bordereaux" if lot == "lot" else "")
         + (f" · {lot} du scan d'origine" if lot.startswith("p.") else ""))
     for libelle, cle in (("Motif", "motif_validation"), ("Erreur", "erreur")):
         valeur = scan.get(cle)
         if isinstance(valeur, str) and valeur.strip():
             st.caption(f"{libelle} : {valeur.strip()}")
+    if scan.get("statut") == repository.STATUT_SCAN_DECOUPE:
+        try:
+            fils = repository.segments_du_lot(scan_id)
+        except Exception:
+            fils = None
+        if fils is not None and not fils.empty:
+            st.markdown("**Ce que ce lot est devenu :**")
+            st.dataframe(pd.DataFrame({
+                "Pages": [f"{int(d)}-{int(f)}" for d, f in
+                          zip(fils["page_debut"], fils["page_fin"])],
+                "Où il en est": fils["statut"].map(repository.libelle_statut_scan),
+                "Motif": fils["motif_validation"].fillna(""),
+            }), hide_index=True, width="stretch")
     pdf = scan.get("contenu") or b""
     if len(pdf) <= 1:
         st.info("Le PDF de ce scan a été purgé (délai de conservation dépassé). "
@@ -2403,19 +2240,207 @@ def _parse_date_scan(valeur):
 
 
 # =====================================================================
+# VUE « GESTION » — référentiels, rôles, qualité et paramètres, en onglets
+# =====================================================================
+ONGLETS_GESTION = ["🏭 Fournisseurs", "🤝 Clients", "👤 Gestionnaires",
+                   "💼 Portefeuilles", "🚪 Quais", "📍 Adresses",
+                   "🏢 Sites logistiques", "📋 PLA", "🔐 Rôles",
+                   "🤖 Qualité IA", "⚙️ Paramètres"]
+
+
+def vue_gestion() -> None:
+    # Un seul onglet est calculé à la fois : passer de l'un à l'autre ne
+    # recharge pas les dix autres référentiels.
+    memoriser_filtres("gestion", ["gestion_onglet"])
+    onglet = st.segmented_control(
+        "Onglet", ONGLETS_GESTION, key="gestion_onglet",
+        default=ONGLETS_GESTION[0], label_visibility="collapsed")
+    if not onglet:
+        # Recliquer sur l'onglet actif le désélectionne : on y reste.
+        _demander_maj("gestion_onglet",
+                      st.session_state.get("_gestion_onglet") or ONGLETS_GESTION[0])
+    st.session_state["_gestion_onglet"] = onglet
+    nom = onglet.split(" ", 1)[1]
+    st.markdown(f"#### {onglet}")
+
+    if nom == "Fournisseurs":
+        st.caption("Fournisseurs connus de la solution. Ceux de l'ERP sont mis "
+                   "à jour par la synchronisation quotidienne.")
+        vue_referentiel(
+            "tiers", nom, valeurs_fixes={"type_tiers": repository.TIERS_FOURNISSEUR},
+            config_colonnes={
+                "name": st.column_config.TextColumn("Fournisseur", required=True)})
+    elif nom == "Clients":
+        st.caption("Clients connus de la solution. Ceux de l'ERP sont mis à "
+                   "jour par la synchronisation quotidienne.")
+        vue_referentiel(
+            "tiers", nom, valeurs_fixes={"type_tiers": repository.TIERS_CLIENT},
+            config_colonnes={
+                "name": st.column_config.TextColumn("Client", required=True)})
+    elif nom == "Gestionnaires":
+        st.caption("Les approvisionneurs. Chacun est rattaché à ses "
+                   "fournisseurs dans l'onglet Portefeuilles.")
+        vue_referentiel(
+            "gestionnaires", nom,
+            config_colonnes={
+                "code_gestionnaire": st.column_config.TextColumn(
+                    "Code gestionnaire", required=True),
+                "nom_affichage": st.column_config.TextColumn(
+                    "Nom affiché", help="Ex. « Younes El Hachi »"),
+                "email": st.column_config.TextColumn(
+                    "E-mail", help="Ex. prenom.nom@emotors.com"),
+            })
+    elif nom == "Portefeuilles":
+        st.caption("Qui suit quel fournisseur : sert au filtre « Gestionnaire » "
+                   "des vues BL, avis d'expédition et rapprochement.")
+        vue_portefeuilles()
+    elif nom == "Quais":
+        st.caption("Les quais proposés à la validation d'un BL.")
+        vue_referentiel(
+            "quais", nom,
+            config_colonnes={
+                "code_quai": st.column_config.TextColumn("Code quai", required=True)})
+    elif nom == "Adresses":
+        st.caption("Adresses de sites, rattachées aux tiers dans l'onglet "
+                   "Sites logistiques.")
+        vue_referentiel(
+            "adresses", nom,
+            config_colonnes={
+                "adresse": st.column_config.TextColumn("Adresse", required=True)})
+    elif nom == "Sites logistiques":
+        st.caption("Adresses de chaque tiers : aident la lecture automatique à "
+                   "reconnaître le bon fournisseur ou client.")
+        vue_sites_logistiques()
+    elif nom == "PLA":
+        vue_pla()
+    elif nom == "Rôles":
+        vue_roles()
+    elif nom == "Qualité IA":
+        vue_qualite_ia()
+    else:
+        vue_parametres()
+
+
+# ---------------------------------------------------------------------
+# Onglet « Paramètres » — réglages partagés par l'application et les jobs
+# ---------------------------------------------------------------------
+def _champ_parametre(parametre) -> object:
+    """Le widget d'un réglage, pré-rempli avec sa valeur en vigueur."""
+    cle_widget = f"param_{parametre.cle}"
+    actuelle = parametres.valeur(parametre.cle)
+    defaut = parametres.valeur_par_defaut(parametre.cle)
+    personnalise = parametres.est_personnalise(parametre.cle)
+    aide = parametre.aide or None
+    if parametre.type == parametres.BOOLEEN:
+        valeur = st.toggle(parametre.libelle, value=actuelle == "true",
+                           key=cle_widget, help=aide, disabled=LECTURE_SEULE)
+        defaut_lisible = "oui" if defaut == "true" else "non"
+    elif parametre.type == parametres.DATE:
+        try:
+            initiale = datetime.date.fromisoformat(actuelle) if actuelle else None
+        except ValueError:
+            initiale = None
+        valeur = st.date_input(parametre.libelle, value=initiale, key=cle_widget,
+                               help=aide, format="DD/MM/YYYY",
+                               disabled=LECTURE_SEULE)
+        defaut_lisible = "aucune (tous les avis)"
+    elif parametre.type == parametres.ENTIER:
+        valeur = st.number_input(
+            parametre.libelle, value=int(actuelle or parametre.defaut or 0),
+            min_value=parametre.minimum, max_value=parametre.maximum, step=1,
+            key=cle_widget, help=aide, disabled=LECTURE_SEULE)
+        defaut_lisible = defaut
+    else:
+        valeur = st.text_input(parametre.libelle, value=actuelle, key=cle_widget,
+                               help=aide, disabled=LECTURE_SEULE)
+        defaut_lisible = defaut or "vide"
+    st.caption(f"✏️ Réglé dans l'application — valeur par défaut : {defaut_lisible}"
+               if personnalise else "Valeur par défaut")
+    return valeur
+
+
+def vue_parametres() -> None:
+    st.caption(
+        "Ces réglages s'appliquent **à l'application et aux jobs planifiés**. "
+        "Une valeur réglée ici prime sur le paramètre du job ; revenir à la "
+        "valeur par défaut la retire.")
+    if not repository.parametres_disponibles():
+        st.warning("La table des réglages n'existe pas encore : exécutez la "
+                   "migration `V003__parametres.sql` dans l'éditeur SQL "
+                   "Lakebase. En attendant, les valeurs affichées sont celles "
+                   "par défaut et ne peuvent pas être enregistrées.")
+    saisies: dict[str, object] = {}
+    groupes = []
+    for parametre in parametres.DEFINITIONS:
+        if parametre.groupe not in groupes:
+            groupes.append(parametre.groupe)
+    for groupe in groupes:
+        definitions = [p for p in parametres.DEFINITIONS if p.groupe == groupe]
+        technique = all(p.technique for p in definitions)
+        conteneur = (st.expander(f"🔌 {groupe} (technique)", expanded=False)
+                     if technique else st.container(border=True))
+        with conteneur:
+            if not technique:
+                st.markdown(f"##### {groupe}")
+            else:
+                st.caption("Renseigné automatiquement par le job d'ingestion à "
+                           "sa première exécution. À ne modifier que si la "
+                           "boîte de scan change.")
+            colonnes = st.columns(2)
+            for rang, parametre in enumerate(definitions):
+                with colonnes[rang % 2]:
+                    saisies[parametre.cle] = _champ_parametre(parametre)
+
+    if LECTURE_SEULE:
+        return
+    if st.button("💾 Enregistrer les paramètres", type="primary"):
+        rbac.exiger_vue(vue, CTX_RBAC, rbac.MODIFICATION)
+        modifications = {}
+        for cle, saisie in saisies.items():
+            parametre = parametres.PAR_CLE[cle]
+            try:
+                nouvelle = parametres.normaliser(parametre, saisie)
+                defaut = parametres.normaliser(
+                    parametre, parametres.valeur_par_defaut(cle))
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+            # Revenir à la valeur par défaut = retirer le réglage.
+            modifications[cle] = "" if nouvelle == defaut else nouvelle
+        try:
+            modifiees = parametres.enregistrer(modifications, utilisateur)
+        except ValueError as exc:
+            st.error(str(exc))
+            return
+        except Exception as exc:
+            st.error(f"Enregistrement impossible : {exc} "
+                     "(migration V003 exécutée ?)")
+            return
+        if modifiees:
+            libelles = ", ".join(parametres.PAR_CLE[c].libelle for c in modifiees)
+            ui.set_flash("success", f"Paramètres enregistrés : {libelles}.")
+        else:
+            ui.set_flash("info", "Aucun paramètre n'a changé.")
+        st.rerun()
+
+
+# =====================================================================
 # ROUTAGE
 # =====================================================================
 def render_vue_courante() -> None:
+    libelle = LIBELLES_VUES.get(vue, vue)
+    titre = libelle if section in ("", "Administration", "Pipeline") \
+        else f"{libelle} · {section.lower()}"
     if PLEIN_ECRAN:
-        st.markdown(f"#### 🧾 Scans à valider · {section.lower()}")
-    elif vue != VUE_DASHBOARD:
-        st.markdown(f"### {section} › {LIBELLES_VUES.get(vue, vue)}")
+        if not st.session_state.get("scan_ouvert"):
+            st.markdown(f"### 🧾 {titre}")
+            st.caption(AIDE_VUES.get(vue, ""))
+    else:
+        st.markdown(f"### {titre}")
+        if AIDE_VUES.get(vue):
+            st.caption(AIDE_VUES[vue])
 
-    if vue == VUE_DASHBOARD:
-        render_dashboard()
-    elif vue == VUE_RAPPORTS:
-        vue_rapports()
-    elif vue == "BL réception":
+    if vue == "BL réception":
         vue_bl(vue, repository.TYPES_ACHAT)
     elif vue == "BL expédition":
         vue_bl(vue, repository.TYPES_VENTE)
@@ -2433,66 +2458,8 @@ def render_vue_courante() -> None:
         vue_validation_scans(repository.SENS_VENTE)
     elif vue == "Scans reçus":
         vue_scans_recus()
-    elif vue == "Fournisseurs":
-        vue_referentiel(
-            "tiers",
-            vue,
-            valeurs_fixes={"type_tiers": repository.TIERS_FOURNISSEUR},
-            config_colonnes={
-                "name": st.column_config.TextColumn("Fournisseur", required=True)
-            },
-        )
-    elif vue == "Clients":
-        vue_referentiel(
-            "tiers",
-            vue,
-            valeurs_fixes={"type_tiers": repository.TIERS_CLIENT},
-            config_colonnes={
-                "name": st.column_config.TextColumn("Client", required=True)
-            },
-        )
-    elif vue == "Gestionnaires":
-        vue_referentiel(
-            "gestionnaires",
-            vue,
-            config_colonnes={
-                "code_gestionnaire": st.column_config.TextColumn(
-                    "Code gestionnaire", required=True
-                ),
-                "nom_affichage": st.column_config.TextColumn(
-                    "Nom affiché", help="Ex. « Younes El Hachi »"
-                ),
-                "email": st.column_config.TextColumn(
-                    "E-mail Microsoft 365", help="Ex. prenom.nom@emotors.com"
-                ),
-            },
-        )
-    elif vue == "Portefeuilles":
-        vue_portefeuilles()
-    elif vue == "Quais":
-        vue_referentiel(
-            "quais",
-            vue,
-            config_colonnes={
-                "code_quai": st.column_config.TextColumn("Code quai", required=True)
-            },
-        )
-    elif vue == "Adresses":
-        vue_referentiel(
-            "adresses",
-            vue,
-            config_colonnes={
-                "adresse": st.column_config.TextColumn("Adresse", required=True)
-            },
-        )
-    elif vue == "Sites logistiques":
-        vue_sites_logistiques()
-    elif vue == "PLA":
-        vue_pla()
-    elif vue == "Rôles":
-        vue_roles()
-    elif vue == "Qualité IA":
-        vue_qualite_ia()
+    elif vue == VUE_GESTION:
+        vue_gestion()
 
 
 try:

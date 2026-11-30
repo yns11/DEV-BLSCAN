@@ -1,6 +1,6 @@
 """Couche d'accès aux données de BLDEMAT V5 Professional.
 
-Métadonnées ET binaires documentaires (pages scannées, PDF des rapports) sont
+Métadonnées ET binaires documentaires (pages scannées, PDF des scans) sont
 stockés dans Lakebase PostgreSQL. Toutes les mutations critiques sont
 atomiques et auditées.
 """
@@ -23,19 +23,6 @@ from .config import get_settings
 from .validation import normalize_bl_number
 
 logger = logging.getLogger("bl.repository")
-
-STATUT_OK = "1"
-STATUT_EDI_NOK = "0"
-
-
-def libelle_statut(statut_bl: str) -> str:
-    """Libellé lisible de l'état EDI d'un BL.
-
-    Vit ici, à côté de la constante qu'il traduit, et non dans `ui` : les
-    tâches Lakeflow en ont besoin, et `ui` importe
-    Streamlit — absent de l'environnement d'un job. `ui.libelle_statut` reste
-    disponible pour l'application, par réexport."""
-    return "✅ OK" if statut_bl == STATUT_OK else "🟥 EDI NOK"
 
 # --- Types d'opération -----------------------------------------------------
 TYPE_RECEPTION = "RECEPTION"
@@ -77,9 +64,7 @@ def operation_avec_plage_et_quai(type_operation: str) -> bool:
     return type_operation in (TYPE_RECEPTION, TYPE_EXPEDITION)
 
 
-def operation_avec_statut(type_operation: str) -> bool:
-    """L'état OK / EDI NOK n'existe que pour une nouvelle réception."""
-    return type_operation == TYPE_RECEPTION
+
 
 
 # --- Plages horaires -------------------------------------------------------
@@ -185,16 +170,35 @@ def lister_gestionnaires() -> list[str]:
     return df["code_gestionnaire"].tolist() if df is not None else []
 
 
+def _desadv_depuis(sens: str, alias: str = "") -> tuple[str, dict]:
+    """Fragment SQL limitant les avis d'expédition à ceux intégrés à partir de
+    la date de début de rapprochement du sens (Gestion ▸ Paramètres).
+
+    Renvoie `(fragment, paramètres)` ; fragment vide si aucune date n'est
+    réglée. Un avis sans aucune date (saisi à la main) est toujours conservé :
+    on ne peut pas dire qu'il est antérieur."""
+    s = get_settings()
+    debut = (s.rapprochement_debut_achat if sens == SENS_ACHAT
+             else s.rapprochement_debut_vente)
+    if debut is None:
+        return "", {}
+    a = alias
+    return (f" AND (COALESCE({a}integrationdate, {a}issuedatetime::date) "
+            f">= %(debut_rappro)s OR ({a}integrationdate IS NULL "
+            f"AND {a}issuedatetime IS NULL))", {"debut_rappro": debut})
+
+
 @cache_lecture(ttl=300)
 def fournisseur_pour_bl(numero_bl: str, sens: str) -> Optional[str]:
     """Tiers annoncé par l'avis d'expédition (DESADV) du sens donné pour ce
     numéro de BL — None si absent (l'utilisateur choisira manuellement)."""
     s = get_settings()
+    depuis, p_depuis = _desadv_depuis(sens)
     df = _run(
         f"SELECT nom_fournisseur FROM {s.pg_schema}.base_desadv "
         "WHERE upper(numero_bl) = upper(%(num)s) AND sens = %(sens)s "
-        "AND actif = true LIMIT 1",
-        params={"num": numero_bl, "sens": sens},
+        f"AND actif = true{depuis} LIMIT 1",
+        params={"num": numero_bl, "sens": sens, **p_depuis},
         fetch=True,
     )
     if df is None or df.empty:
@@ -245,14 +249,87 @@ def bls_desadv_pour_tiers(tiers: str, sens: str, limite: int = 200) -> list[str]
     if not tiers:
         return []
     s = get_settings()
+    depuis, p_depuis = _desadv_depuis(sens)
     df = _run(
         f"SELECT numero_bl FROM {s.pg_schema}.base_desadv "
-        "WHERE nom_fournisseur = %(t)s AND sens = %(sens)s AND actif = true "
+        f"WHERE nom_fournisseur = %(t)s AND sens = %(sens)s AND actif = true{depuis} "
         "ORDER BY integrationdate DESC NULLS LAST, numero_bl LIMIT %(lim)s",
-        params={"t": tiers, "sens": sens, "lim": limite},
+        params={"t": tiers, "sens": sens, "lim": limite, **p_depuis},
         fetch=True,
     )
     return df["numero_bl"].tolist() if df is not None and not df.empty else []
+
+
+# ---------------------------------------------------------------------------
+# Réglages modifiables depuis l'application (table `parametres`, V003)
+# ---------------------------------------------------------------------------
+@cache_lecture(ttl=30)
+def lire_parametres() -> dict:
+    """Réglages enregistrés : `{clé: valeur}`. Dictionnaire vide si la table
+    n'existe pas encore (migration V003 non jouée) — l'application et les jobs
+    fonctionnent alors sur leurs valeurs par défaut."""
+    s = get_settings()
+    try:
+        df = _run(f"SELECT cle, valeur FROM {s.pg_schema}.parametres", fetch=True)
+    except Exception as exc:
+        logger.warning("Réglages indisponibles (migration V003 exécutée ?) : %s", exc)
+        return {}
+    if df is None or df.empty:
+        return {}
+    return {str(ligne["cle"]): str(ligne["valeur"]) for _, ligne in df.iterrows()}
+
+
+def parametres_disponibles() -> bool:
+    """La table des réglages existe-t-elle (migration V003 jouée) ?"""
+    s = get_settings()
+    try:
+        _run(f"SELECT 1 FROM {s.pg_schema}.parametres LIMIT 1", fetch=True)
+        return True
+    except Exception:
+        return False
+
+
+def ecrire_parametre(cle: str, valeur: str, utilisateur: str) -> None:
+    s = get_settings()
+    _run(f"INSERT INTO {s.pg_schema}.parametres (cle, valeur, modifie_par) "
+         "VALUES (%(c)s, %(v)s, %(u)s) ON CONFLICT (cle) DO UPDATE SET "
+         "valeur = EXCLUDED.valeur, modifie_par = EXCLUDED.modifie_par, "
+         "modifie_le = now()",
+         params={"c": cle, "v": valeur, "u": utilisateur})
+    lire_parametres.clear()
+
+
+def supprimer_parametre(cle: str) -> None:
+    """Retire un réglage : la valeur par défaut s'applique de nouveau."""
+    s = get_settings()
+    _run(f"DELETE FROM {s.pg_schema}.parametres WHERE cle = %(c)s",
+         params={"c": cle})
+    lire_parametres.clear()
+
+
+def amorcer_parametres(valeurs: dict, utilisateur: str) -> int:
+    """Enregistre des réglages UNIQUEMENT s'ils sont absents : sert au job
+    d'ingestion à faire connaître à l'application la boîte qu'il relève, sans
+    jamais écraser ce qui a été réglé dans l'application. Renvoie le nombre de
+    clés ajoutées ; 0 (sans erreur) si la table n'existe pas."""
+    s = get_settings()
+    ajoutees = 0
+    try:
+        with database.transaction() as tx:
+            for cle, valeur in valeurs.items():
+                if valeur is None or str(valeur).strip() == "":
+                    continue
+                ligne = tx.fetch_one(
+                    f"INSERT INTO {s.pg_schema}.parametres (cle, valeur, modifie_par) "
+                    "VALUES (%(c)s, %(v)s, %(u)s) ON CONFLICT (cle) DO NOTHING "
+                    "RETURNING cle",
+                    {"c": cle, "v": str(valeur).strip(), "u": utilisateur})
+                ajoutees += 1 if ligne else 0
+    except Exception as exc:
+        logger.warning("Amorçage des réglages impossible : %s", exc)
+        return 0
+    lire_parametres.clear()
+    return ajoutees
 
 
 def vider_caches_referentiels() -> None:
@@ -429,12 +506,10 @@ def sauver_referentiel(nom: str, df_avant: pd.DataFrame, df_apres: pd.DataFrame,
 # ---------------------------------------------------------------------------
 def lire_desadv(sens: str, numero: str = "", fournisseur: str = "",
                 gestionnaire: str = "", date_min: Optional[datetime.date] = None,
-                date_max: Optional[datetime.date] = None,
-                statut_edi: str = "") -> pd.DataFrame:
+                date_max: Optional[datetime.date] = None) -> pd.DataFrame:
     """Avis d'expédition d'un sens (ACHAT/VENTE), avec filtres numéro de BL,
-    tiers, gestionnaire (via portefeuille), plage de dates d'intégration et
-    état du message EDI ('OK' / 'EDI NOK'). Renvoie numero_bl, nom_fournisseur,
-    issuedatetime, integrationdate, statut_edi."""
+    tiers, gestionnaire (via portefeuille) et plage de dates d'intégration.
+    Renvoie numero_bl, nom_fournisseur, issuedatetime, integrationdate."""
     s = get_settings()
     conditions = ["sens = %(sens)s", "actif = true"]
     params: dict = {"sens": sens}
@@ -455,12 +530,11 @@ def lire_desadv(sens: str, numero: str = "", fournisseur: str = "",
     if date_max:
         conditions.append("integrationdate <= %(dmax)s")
         params["dmax"] = date_max
-    if statut_edi:
-        conditions.append("statut_edi = %(sedi)s")
-        params["sedi"] = statut_edi
-    where = " AND ".join(conditions)
+    depuis, p_depuis = _desadv_depuis(sens)
+    params.update(p_depuis)
+    where = " AND ".join(conditions) + depuis
     return _run(
-        f"SELECT numero_bl, nom_fournisseur, issuedatetime, integrationdate, statut_edi "
+        f"SELECT numero_bl, nom_fournisseur, issuedatetime, integrationdate "
         f"FROM {s.pg_schema}.base_desadv WHERE {where} "
         "ORDER BY integrationdate DESC NULLS LAST, numero_bl",
         params=params, fetch=True)
@@ -500,110 +574,6 @@ def lire_portefeuilles(gestionnaire: str = "", fournisseur: str = "") -> pd.Data
         f"SELECT code_gestionnaire, nom_fournisseur FROM {s.pg_schema}.portefeuilles "
         f"WHERE {where} ORDER BY code_gestionnaire, nom_fournisseur",
         params=params, fetch=True)
-
-
-# ---------------------------------------------------------------------------
-# Rapports d'activité périodiques
-# ---------------------------------------------------------------------------
-def bl_periode(debut: datetime.date, fin: datetime.date) -> pd.DataFrame:
-    """BL dont la date d'opération tombe dans [debut, fin], **y compris** les
-    supprimés et les non-complets : le rapport doit pouvoir compter les
-    anomalies de saisie, pas seulement l'activité nominale."""
-    s = get_settings()
-    return _run(
-        f"SELECT id_bl, numero_bl, date_reception, plage_horaire, type_operation, "
-        "sens, statut_bl, nom_fournisseur, quai_reception, document_statut, "
-        "est_supprime, desadv_rapproche, saisie_par, saisie_le "
-        f"FROM {s.pg_schema}.suivi_bl "
-        "WHERE date_reception BETWEEN %(d)s AND %(f)s",
-        params={"d": debut, "f": fin}, fetch=True)
-
-
-def qualite_periode(debut: datetime.date, fin: datetime.date) -> pd.DataFrame:
-    """Précision de l'extraction IA sur la période, agrégée par champ."""
-    s = get_settings()
-    return _run(
-        f"SELECT champ, count(*) AS mesures, "
-        "count(*) FILTER (WHERE identique) AS exactes "
-        f"FROM {s.pg_schema}.qualite_extraction "
-        "WHERE cree_le >= %(d)s AND cree_le < %(f)s "
-        "GROUP BY champ ORDER BY champ",
-        params={"d": debut, "f": fin + datetime.timedelta(days=1)}, fetch=True)
-
-
-def enregistrer_rapport(periodicite: str, periode_debut: datetime.date,
-                        periode_fin: datetime.date, libelle: str, contenu: bytes,
-                        synthese: str, analyse_ia: bool, metriques: dict,
-                        genere_par: str) -> int:
-    """Enregistre (ou REMPLACE) le rapport d'une période. Renvoie son id."""
-    s = get_settings()
-    with database.transaction() as tx:
-        ligne = tx.fetch_one(
-            f"INSERT INTO {s.pg_schema}.rapports_activite "
-            "(periodicite, periode_debut, periode_fin, libelle, contenu, "
-            " taille_octets, synthese, analyse_ia, metriques, genere_par) "
-            "VALUES (%(p)s, %(d)s, %(f)s, %(lib)s, %(c)s, %(taille)s, %(syn)s, "
-            "        %(ia)s, %(m)s::jsonb, %(par)s) "
-            "ON CONFLICT (periodicite, periode_debut) DO UPDATE SET "
-            "  periode_fin = EXCLUDED.periode_fin, libelle = EXCLUDED.libelle, "
-            "  contenu = EXCLUDED.contenu, taille_octets = EXCLUDED.taille_octets, "
-            "  synthese = EXCLUDED.synthese, analyse_ia = EXCLUDED.analyse_ia, "
-            "  metriques = EXCLUDED.metriques, genere_le = now(), "
-            "  genere_par = EXCLUDED.genere_par "
-            "RETURNING id",
-            {"p": periodicite, "d": periode_debut, "f": periode_fin,
-             "lib": libelle, "c": contenu, "taille": len(contenu),
-             "syn": synthese or None, "ia": analyse_ia,
-             "m": json.dumps(metriques, ensure_ascii=False, default=str),
-             "par": genere_par},
-        )
-    return int(ligne["id"])
-
-
-def lister_rapports(periodicites: Optional[list[str]] = None,
-                    date_min: Optional[datetime.date] = None,
-                    date_max: Optional[datetime.date] = None,
-                    limite: int = 300) -> pd.DataFrame:
-    """Catalogue des rapports, **sans le PDF** (colonne lourde chargée à la
-    demande par `telecharger_rapport`)."""
-    s = get_settings()
-    conditions, params = ["true"], {"lim": limite}
-    if periodicites:
-        conditions.append("periodicite = ANY(%(per)s)")
-        params["per"] = list(periodicites)
-    if date_min:
-        conditions.append("periode_fin >= %(dmin)s")
-        params["dmin"] = date_min
-    if date_max:
-        conditions.append("periode_debut <= %(dmax)s")
-        params["dmax"] = date_max
-    return _run(
-        f"SELECT id, periodicite, libelle, periode_debut, periode_fin, "
-        "taille_octets, analyse_ia, synthese, genere_le, genere_par "
-        f"FROM {s.pg_schema}.rapports_activite WHERE {' AND '.join(conditions)} "
-        "ORDER BY periode_debut DESC, periodicite LIMIT %(lim)s",
-        params=params, fetch=True)
-
-
-def telecharger_rapport(rapport_id: int) -> Optional[dict]:
-    """PDF et métadonnées d'un rapport, ou None s'il n'existe plus."""
-    s = get_settings()
-    with database.transaction() as tx:
-        ligne = tx.fetch_one(
-            f"SELECT id, periodicite, libelle, periode_debut, periode_fin, "
-            "contenu, synthese, analyse_ia, metriques, genere_le, genere_par "
-            f"FROM {s.pg_schema}.rapports_activite WHERE id = %(id)s",
-            {"id": rapport_id})
-    if ligne is None:
-        return None
-    ligne["contenu"] = bytes(ligne["contenu"])
-    return ligne
-
-
-def supprimer_rapport(rapport_id: int) -> None:
-    s = get_settings()
-    _run(f"DELETE FROM {s.pg_schema}.rapports_activite WHERE id = %(id)s",
-         params={"id": rapport_id})
 
 
 # ---------------------------------------------------------------------------
@@ -804,13 +774,39 @@ def segments_du_lot(parent_id: int) -> pd.DataFrame:
         params={"id": parent_id}, fetch=True)
 
 
-def rouvrir_decoupage(parent_id: int, utilisateur: str) -> str:
-    """Annule le découpage d'un lot pour le refaire à la main.
+def bl_issus_du_lot(parent_id: int) -> pd.DataFrame:
+    """BL créés à partir des bordereaux d'un lot : numéro, tiers, origine, et
+    s'ils ont été retouchés à la main depuis (`modifie_par`)."""
+    s = get_settings()
+    df = _run(
+        f"SELECT DISTINCT b.id_bl, b.numero_bl, b.nom_fournisseur, b.origine, "
+        "b.modifie_par, b.modifie_le, b.est_supprime "
+        f"FROM {s.pg_schema}.scans_recus f "
+        f"JOIN {s.pg_schema}.suivi_bl b ON b.id_bl = f.id_bl "
+        "WHERE f.id_parent = %(id)s ORDER BY b.numero_bl",
+        params={"id": parent_id}, fetch=True)
+    return df if df is not None else pd.DataFrame(
+        columns=["id_bl", "numero_bl", "nom_fournisseur", "origine",
+                 "modifie_par", "modifie_le", "est_supprime"])
 
-    Possible tant qu'AUCUN bordereau n'a été créé à partir du lot : les
-    groupes sont alors supprimés et le lot revient en confirmation. Renvoie
-    une chaîne vide en cas de succès, sinon la raison du refus — on ne défait
-    jamais un découpage dont un BL existe déjà."""
+
+def rouvrir_decoupage(parent_id: int, utilisateur: str,
+                      supprimer_bl: bool = False) -> str:
+    """Annule le découpage d'un lot pour le refaire.
+
+    Les groupes sont supprimés et le lot revient en confirmation. Renvoie une
+    chaîne vide en cas de succès, sinon la raison du refus.
+
+    Si des BL ont déjà été créés à partir du lot, il faut `supprimer_bl=True` :
+    ils sont alors supprimés DÉFINITIVEMENT (et non logiquement, ce qui
+    laisserait leur numéro réservé et empêcherait de les recréer), dans la même
+    transaction. Deux garde-fous, pour ne jamais effacer un travail sans le
+    dire :
+
+    * un BL retouché à la main depuis sa création bloque l'opération ;
+    * un BL auquel des pages d'un AUTRE scan ont été ajoutées aussi.
+
+    Un BL que quelqu'un a déjà supprimé depuis la vue BL ne bloque pas."""
     s = get_settings()
     with database.transaction() as tx:
         parent = tx.fetch_one(
@@ -825,23 +821,138 @@ def rouvrir_decoupage(parent_id: int, utilisateur: str) -> str:
         fils = tx.fetch_dataframe(
             f"SELECT id, statut, id_bl FROM {s.pg_schema}.scans_recus "
             "WHERE id_parent = %(id)s FOR UPDATE", {"id": parent_id})
+        ids_bl: list[str] = []
         for _, ligne in (fils.iterrows() if fils is not None else []):
-            if ligne["statut"] in (STATUT_SCAN_AUTO, STATUT_SCAN_VALIDE) \
-                    or not pd.isna(ligne["id_bl"]):
-                return ("Un BL a déjà été créé à partir de ce lot : le "
-                        "découpage ne peut plus être refait.")
             if ligne["statut"] == STATUT_SCAN_EN_ANALYSE:
                 return ("Le pipeline analyse ce lot en ce moment : réessayez "
                         "dans quelques minutes.")
+            if not pd.isna(ligne["id_bl"]) and ligne["id_bl"] not in ids_bl:
+                ids_bl.append(str(ligne["id_bl"]))
+        if ids_bl and not supprimer_bl:
+            return ("Un BL a déjà été créé à partir de ce lot : le redécouper "
+                    "suppose de supprimer ce BL.")
+        if ids_bl:
+            bls = tx.fetch_dataframe(
+                f"SELECT id_bl, numero_bl, modifie_par, est_supprime "
+                f"FROM {s.pg_schema}.suivi_bl WHERE id_bl = ANY(%(ids)s) FOR UPDATE",
+                {"ids": ids_bl})
+            for _, bl in bls.iterrows():
+                if bool(bl["est_supprime"]):
+                    continue
+                if isinstance(bl["modifie_par"], str) and bl["modifie_par"].strip():
+                    return (f"Le BL « {bl['numero_bl']} » a été modifié par "
+                            f"{bl['modifie_par']} depuis sa création : il n'est "
+                            "pas supprimé automatiquement. Supprimez-le d'abord "
+                            "depuis la vue BL si vous voulez redécouper ce lot.")
+            ailleurs = tx.fetch_one(
+                f"SELECT count(*) AS n FROM {s.pg_schema}.scans_recus "
+                "WHERE id_bl = ANY(%(ids)s) "
+                "AND id_parent IS DISTINCT FROM %(id)s AND id <> %(id)s",
+                {"ids": ids_bl, "id": parent_id})
+            if ailleurs and int(ailleurs["n"] or 0):
+                return ("Des pages d'un autre scan ont été ajoutées à l'un des "
+                        "BL de ce lot : il ne peut pas être supprimé "
+                        "automatiquement.")
+        # Les fils d'abord : ils référencent les BL.
         tx.execute(f"DELETE FROM {s.pg_schema}.scans_recus "
                    "WHERE id_parent = %(id)s", {"id": parent_id})
+        if ids_bl:
+            for _, bl in bls.iterrows():
+                _auditer_tx(tx, str(bl["id_bl"]), "SUPPRESSION_DEFINITIVE",
+                            utilisateur, avant=bl["numero_bl"],
+                            apres=f"redécoupage du lot {parent_id}")
+            tx.execute(f"DELETE FROM {s.pg_schema}.pieces_jointes_bl "
+                       "WHERE id_bl = ANY(%(ids)s)", {"ids": ids_bl})
+            tx.execute(f"DELETE FROM {s.pg_schema}.suivi_bl "
+                       "WHERE id_bl = ANY(%(ids)s)", {"ids": ids_bl})
         tx.execute(
             f"UPDATE {s.pg_schema}.scans_recus SET statut = 'A_DECOUPER', "
             "motif_validation = %(motif)s, traite_le = NULL, "
             "verrouille_par = %(u)s, verrouille_le = now() WHERE id = %(id)s",
             {"id": parent_id, "u": utilisateur,
-             "motif": f"Découpage rouvert par {utilisateur}."})
+             "motif": (f"Découpage rouvert par {utilisateur}"
+                       + (f" ({len(ids_bl)} BL supprimé(s))." if ids_bl else "."))})
     return ""
+
+
+def bl_existant(numero_bl: str, type_operation: str) -> Optional[dict]:
+    """Le BL qui porte déjà ce numéro dans le sens de l'opération, ou None.
+    Renvoie id_bl, numero_bl, nom_fournisseur, est_supprime et nb_pages."""
+    s = get_settings()
+    df = _run(
+        f"SELECT b.id_bl, b.numero_bl, b.nom_fournisseur, b.est_supprime, "
+        f"(SELECT count(*) FROM {s.pg_schema}.pieces_jointes_bl p "
+        "  WHERE p.id_bl = b.id_bl) AS nb_pages "
+        f"FROM {s.pg_schema}.suivi_bl b "
+        "WHERE upper(b.numero_bl) = upper(%(num)s) AND b.sens = %(sens)s LIMIT 1",
+        params={"num": (numero_bl or "").strip(),
+                "sens": sens_operation(type_operation)}, fetch=True)
+    if df is None or df.empty:
+        return None
+    ligne = df.iloc[0]
+    return {"id_bl": str(ligne["id_bl"]), "numero_bl": str(ligne["numero_bl"]),
+            "nom_fournisseur": ligne["nom_fournisseur"],
+            "est_supprime": bool(ligne["est_supprime"]),
+            "nb_pages": int(ligne["nb_pages"] or 0)}
+
+
+def ajouter_pages_au_bl(scan_id: int, id_bl: str, pages: list[bytes],
+                        utilisateur: str) -> int:
+    """Ajoute les pages d'un scan à la SUITE d'un BL existant, puis clôt le
+    scan sur ce BL — en une transaction.
+
+    Cas d'usage : un bordereau coupé en deux par erreur, dont la première
+    moitié a déjà donné un BL. Les pages rejoignent ce BL au lieu de buter sur
+    « numéro déjà enregistré ». Le BL n'est pas marqué « modifié à la main » :
+    il reste supprimable si le lot est redécoupé. Renvoie le nombre de pages
+    ajoutées."""
+    s = get_settings()
+    if not pages:
+        raise ValueError("Aucune page à ajouter.")
+    with database.transaction() as tx:
+        bl = tx.fetch_one(
+            f"SELECT id_bl, numero_bl, est_supprime FROM {s.pg_schema}.suivi_bl "
+            "WHERE id_bl = %(id)s FOR UPDATE", {"id": id_bl})
+        if bl is None:
+            raise ValueError("Ce BL n'existe plus.")
+        if bl["est_supprime"]:
+            raise ValueError(f"Le BL « {bl['numero_bl']} » est supprimé : "
+                             "restaurez-le avant d'y ajouter des pages.")
+        scan = tx.fetch_one(
+            f"SELECT statut FROM {s.pg_schema}.scans_recus "
+            "WHERE id = %(id)s FOR UPDATE", {"id": scan_id})
+        if scan is None or scan["statut"] != STATUT_SCAN_A_VALIDER:
+            raise ValueError("Ce scan n'est plus à valider.")
+        suivant = tx.fetch_one(
+            f"SELECT COALESCE(max(index_page), -1) + 1 AS n "
+            f"FROM {s.pg_schema}.pieces_jointes_bl WHERE id_bl = %(id)s",
+            {"id": id_bl})
+        depart = int(suivant["n"])
+        for decalage, image in enumerate(pages):
+            if len(image) > s.max_image_bytes:
+                raise ValueError(
+                    f"La page {decalage + 1} dépasse la taille autorisée "
+                    f"({len(image)} > {s.max_image_bytes} octets).")
+            tx.execute(
+                f"INSERT INTO {s.pg_schema}.pieces_jointes_bl "
+                "(id_photo, id_bl, contenu, sha256, taille_octets, "
+                " content_type, index_page) "
+                "VALUES (%(idp)s, %(idb)s, %(c)s, %(sha)s, %(taille)s, "
+                "        'image/jpeg', %(idx)s)",
+                {"idp": str(uuid.uuid4()), "idb": id_bl, "c": image,
+                 "sha": hashlib.sha256(image).hexdigest(),
+                 "taille": len(image), "idx": depart + decalage})
+        _auditer_tx(tx, id_bl, "AJOUT_PAGES", utilisateur,
+                    apres=f"{len(pages)} page(s) du scan {scan_id}")
+        tx.execute(
+            f"UPDATE {s.pg_schema}.scans_recus SET statut = %(st)s, "
+            "id_bl = %(bl)s, traite_par = %(u)s, traite_le = now(), "
+            "motif_validation = %(motif)s, verrouille_par = NULL, "
+            "verrouille_le = NULL WHERE id = %(id)s",
+            {"st": STATUT_SCAN_VALIDE, "bl": id_bl, "u": utilisateur,
+             "id": scan_id,
+             "motif": f"Pages ajoutées au BL « {bl['numero_bl']} »."})
+    return len(pages)
 
 
 def stats_lots(depuis: datetime.date) -> dict:
@@ -965,6 +1076,54 @@ def purger_contenu_scans(jours: int) -> int:
             "  AND length(contenu) > 1", {"j": jours})
 
 
+# Libellés des statuts d'un scan, tels qu'un utilisateur les lit.
+LIBELLES_STATUT_SCAN = {
+    "RECU": "⏳ En attente d'analyse",
+    "EN_ANALYSE": "⚙️ Analyse en cours",
+    "TRAITE_AUTO": "✅ BL créé automatiquement",
+    "A_VALIDER": "🟠 À valider",
+    "VALIDE": "✅ BL créé après validation",
+    "REJETE": "🗑️ Écarté",
+    "ERREUR": "🔴 En erreur",
+    "A_DECOUPER": "✂️ Lot à découper",
+    "DECOUPE": "📑 Lot découpé",
+}
+
+
+def libelle_statut_scan(statut) -> str:
+    return LIBELLES_STATUT_SCAN.get(str(statut), str(statut))
+
+
+@cache_lecture(ttl=15)
+def compteurs_file() -> dict:
+    """Ce qui attend dans la file, par sens et par statut — pour les pastilles
+    de la navigation : `{(sens, statut): nombre}`."""
+    s = get_settings()
+    df = _run(
+        f"SELECT sens, statut, count(*) AS n FROM {s.pg_schema}.scans_recus "
+        "WHERE statut IN ('RECU', 'EN_ANALYSE', 'A_VALIDER', 'A_DECOUPER', 'ERREUR') "
+        "GROUP BY sens, statut", fetch=True)
+    if df is None or df.empty:
+        return {}
+    return {(str(l["sens"]), str(l["statut"])): int(l["n"]) for _, l in df.iterrows()}
+
+
+def remettre_en_file(scan_id: int, utilisateur: str) -> bool:
+    """Renvoie un scan en erreur ou écarté dans la file d'analyse. Refusé si
+    son PDF a été purgé ou s'il a déjà donné un BL. Renvoie True si fait."""
+    s = get_settings()
+    with database.transaction() as tx:
+        ligne = tx.fetch_one(
+            f"UPDATE {s.pg_schema}.scans_recus SET statut = 'RECU', erreur = NULL, "
+            "motif_validation = %(motif)s, traite_le = NULL, traite_par = NULL, "
+            "verrouille_par = NULL, verrouille_le = NULL "
+            "WHERE id = %(id)s AND statut IN ('ERREUR', 'REJETE') "
+            "AND id_bl IS NULL AND length(contenu) > 1 RETURNING id",
+            {"id": scan_id, "motif": f"Remis en file par {utilisateur}."})
+    compteurs_file.clear()
+    return ligne is not None
+
+
 def stats_scans(depuis: datetime.date) -> dict:
     """Compteurs par statut depuis une date — supervision du pipeline."""
     s = get_settings()
@@ -1052,7 +1211,7 @@ def numero_bl_disponible(numero_bl: str, type_operation: str) -> bool:
 
 
 def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
-                         statut_bl: str, type_operation: str, utilisateur: str,
+                         type_operation: str, utilisateur: str,
                          pages: list[bytes], origine: str,
                          date_reception: Optional[datetime.date] = None,
                          quai_reception: Optional[str] = None,
@@ -1079,17 +1238,17 @@ def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
                 f"""
                 INSERT INTO {s.pg_schema}.suivi_bl
                   (id_bl, numero_bl, date_reception, plage_horaire, nom_fournisseur,
-                   quai_reception, statut_bl, comment_bl, saisie_par, saisie_le,
+                   quai_reception, comment_bl, saisie_par, saisie_le,
                    type_operation, est_supprime, source_donnee, document_statut,
                    origine, version)
                 VALUES
                   (%(id)s, %(num)s, %(dr)s, %(plage)s, %(frs)s, %(quai)s,
-                   %(st)s, %(com)s, %(par)s, now(), %(op)s, false, 'MANUEL',
+                   %(com)s, %(par)s, now(), %(op)s, false, 'MANUEL',
                    'COMPLET', %(orig)s, 1)
                 """,
                 {"id": id_bl, "num": numero_bl, "dr": date_reception,
                  "plage": plage_horaire, "frs": nom_fournisseur,
-                 "quai": quai_reception, "st": statut_bl, "com": comment_bl,
+                 "quai": quai_reception, "com": comment_bl,
                  "par": utilisateur, "op": type_operation, "orig": origine})
             for index, image in enumerate(pages):
                 if len(image) > s.max_image_bytes:
@@ -1116,7 +1275,6 @@ def inserer_bl(
     id_bl: str,
     numero_bl: str,
     nom_fournisseur: str,
-    statut_bl: str,
     type_operation: str,
     utilisateur: str,
     date_reception: Optional[datetime.date] = None,
@@ -1134,11 +1292,11 @@ def inserer_bl(
                 f"""
                 INSERT INTO {s.pg_schema}.suivi_bl
                   (id_bl, numero_bl, date_reception, plage_horaire, nom_fournisseur,
-                   quai_reception, statut_bl, comment_bl, saisie_par, saisie_le,
+                   quai_reception, comment_bl, saisie_par, saisie_le,
                    type_operation, est_supprime, source_donnee, document_statut, version)
                 VALUES
                   (%(id)s, %(num)s, %(dr)s, %(plage)s, %(frs)s, %(quai)s,
-                   %(st)s, %(com)s, %(par)s, now(), %(op)s, false, 'MANUEL', 'BROUILLON', 1)
+                   %(com)s, %(par)s, now(), %(op)s, false, 'MANUEL', 'BROUILLON', 1)
                 """,
                 {
                     "id": id_bl,
@@ -1147,7 +1305,6 @@ def inserer_bl(
                     "plage": plage_horaire,
                     "frs": nom_fournisseur,
                     "quai": quai_reception,
-                    "st": statut_bl,
                     "com": comment_bl,
                     "par": utilisateur,
                     "op": type_operation,
@@ -1233,7 +1390,7 @@ def finaliser_bl(id_bl: str, nombre_pages: int, utilisateur: str) -> None:
 # ---------------------------------------------------------------------------
 # Recherche / lecture (app Administration)
 # ---------------------------------------------------------------------------
-def _conditions_bl(numero, fournisseur, types, date_min, date_max, statut,
+def _conditions_bl(numero, fournisseur, types, date_min, date_max,
                    gestionnaire, inclure_supprimes, prefixe: str = "",
                    champ_date: str = CHAMP_DATE_OPERATION) -> tuple[str, dict]:
     """Clause WHERE commune à la recherche paginée et aux statistiques KPI.
@@ -1280,41 +1437,34 @@ def _conditions_bl(numero, fournisseur, types, date_min, date_max, statut,
         if date_max:
             conditions.append(f"{p}date_reception <= %(dmax)s")
             params["dmax"] = date_max
-    if statut in (STATUT_OK, STATUT_EDI_NOK):
-        conditions.append(f"{p}statut_bl = %(st)s")
-        params["st"] = statut
     return " AND ".join(conditions), params
 
 
 def stats_bl(numero="", fournisseur="", types=None, date_min=None, date_max=None,
              gestionnaire="", inclure_supprimes=False,
              champ_date: str = CHAMP_DATE_OPERATION) -> dict:
-    """KPI du périmètre filtré (hors filtre d'état) : total, OK, EDI NOK et
-    nombre de pages jointes."""
+    """KPI du périmètre filtré : nombre de BL et de pages jointes."""
     s = get_settings()
     where, params = _conditions_bl(numero, fournisseur, types, date_min, date_max,
-                                   None, gestionnaire, inclure_supprimes,
+                                   gestionnaire, inclure_supprimes,
                                    champ_date=champ_date)
     df = _run(
         f"""
-        SELECT COUNT(*) AS total,
-               COUNT(*) FILTER (WHERE statut_bl = '{STATUT_OK}') AS ok,
-               COUNT(*) FILTER (WHERE statut_bl = '{STATUT_EDI_NOK}') AS nok
+        SELECT COUNT(*) AS total
         FROM {s.pg_schema}.suivi_bl WHERE {where}
         """,
         params=params, fetch=True)
     where_b, params_b = _conditions_bl(numero, fournisseur, types, date_min, date_max,
-                                       None, gestionnaire, inclure_supprimes, prefixe="b.")
+                                       gestionnaire, inclure_supprimes, prefixe="b.")
     df_pages = _run(
         f"SELECT COUNT(*) AS n FROM {s.pg_schema}.pieces_jointes_bl p "
         f"JOIN {s.pg_schema}.suivi_bl b ON b.id_bl = p.id_bl WHERE {where_b}",
         params=params_b, fetch=True)
     if df is None or df.empty:
-        return {"total": 0, "ok": 0, "nok": 0, "pages": 0}
+        return {"total": 0, "pages": 0}
     ligne = df.iloc[0]
     pages = int(df_pages["n"].iloc[0]) if df_pages is not None and not df_pages.empty else 0
-    return {"total": int(ligne["total"]), "ok": int(ligne["ok"]),
-            "nok": int(ligne["nok"]), "pages": pages}
+    return {"total": int(ligne["total"]), "pages": pages}
 
 
 def rechercher_bl(
@@ -1323,7 +1473,6 @@ def rechercher_bl(
     types: Optional[list[str]] = None,
     date_min: Optional[datetime.date] = None,
     date_max: Optional[datetime.date] = None,
-    statut: Optional[str] = None,
     gestionnaire: str = "",
     inclure_supprimes: bool = False,
     page: int = 1,
@@ -1337,7 +1486,7 @@ def rechercher_bl(
     date de saisie)."""
     s = get_settings()
     where, params = _conditions_bl(numero, fournisseur, types, date_min, date_max,
-                                   statut, gestionnaire, inclure_supprimes,
+                                   gestionnaire, inclure_supprimes,
                                    champ_date=champ_date)
 
     df_total = _run(
@@ -1408,7 +1557,7 @@ def telecharger_photo(id_photo: str) -> bytes:
 # Mise à jour / suppression logique (app Administration)
 # ---------------------------------------------------------------------------
 CHAMPS_MODIFIABLES = {"numero_bl", "date_reception", "plage_horaire", "nom_fournisseur",
-                      "quai_reception", "statut_bl", "comment_bl"}
+                      "quai_reception", "comment_bl"}
 
 
 def mettre_a_jour_bl(
@@ -1448,7 +1597,7 @@ def mettre_a_jour_bl(
                 f"UPDATE {s.pg_schema}.suivi_bl SET {set_clause}, "
                 "modifie_par = %(par)s, modifie_le = now(), version = version + 1 "
                 "WHERE id_bl = %(id)s AND "
-                "(%(version)s IS NULL OR version = %(version)s)",
+                "(%(version)s::integer IS NULL OR version = %(version)s::integer)",
                 params,
             )
             if updated != 1:
@@ -1477,7 +1626,7 @@ def supprimer_bl(
             f"UPDATE {s.pg_schema}.suivi_bl SET est_supprime = true, "
             "supprime_par = %(par)s, supprime_le = now(), version = version + 1 "
             "WHERE id_bl = %(id)s AND est_supprime = false "
-            "AND (%(version)s IS NULL OR version = %(version)s)",
+            "AND (%(version)s::integer IS NULL OR version = %(version)s::integer)",
             {"id": id_bl, "par": utilisateur, "version": expected_version},
         )
         if count != 1:
@@ -1495,7 +1644,7 @@ def restaurer_bl(
             "supprime_par = NULL, supprime_le = NULL, modifie_par = %(par)s, "
             "modifie_le = now(), version = version + 1 "
             "WHERE id_bl = %(id)s AND est_supprime = true "
-            "AND (%(version)s IS NULL OR version = %(version)s)",
+            "AND (%(version)s::integer IS NULL OR version = %(version)s::integer)",
             {"id": id_bl, "par": utilisateur, "version": expected_version},
         )
         if count != 1:
@@ -1572,6 +1721,8 @@ def lire_ecarts(sens: str, fournisseur: str = "", gestionnaire: str = "",
         conds_bl.append("b.date_reception <= %(dmax)s")
         conds_dsd.append("d.integrationdate <= %(dmax)s")
         params["dmax"] = date_max
+    depuis, p_depuis = _desadv_depuis(sens, "d.")
+    params.update(p_depuis)
     extra_bl = ("  AND " + "\n  AND ".join(conds_bl)) if conds_bl else ""
     extra_dsd = ("  AND " + "\n  AND ".join(conds_dsd)) if conds_dsd else ""
     bl_sans = _run(
@@ -1584,17 +1735,17 @@ def lire_ecarts(sens: str, fournisseur: str = "", gestionnaire: str = "",
           AND NOT EXISTS (SELECT 1 FROM {s.pg_schema}.base_desadv d
                           WHERE upper(d.numero_bl) = upper(b.numero_bl)
                             AND d.sens = %(sens)s
-                            AND d.actif = true)
+                            AND d.actif = true{depuis})
         {extra_bl}
         ORDER BY date_reception DESC NULLS LAST, numero_bl
         """,
         params=params, fetch=True)
     desadv_sans = _run(
         f"""
-        SELECT numero_bl, nom_fournisseur, integrationdate, statut_edi
+        SELECT numero_bl, nom_fournisseur, integrationdate
         FROM {s.pg_schema}.base_desadv d
         WHERE sens = %(sens)s
-          AND d.actif = true
+          AND d.actif = true{depuis}
           AND NOT EXISTS (SELECT 1 FROM {s.pg_schema}.suivi_bl b
                           WHERE upper(b.numero_bl) = upper(d.numero_bl)
                             AND b.type_operation = ANY(%(types)s)

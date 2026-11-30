@@ -91,6 +91,34 @@ def parametres():
     )
 
 
+def dates_debut_rapprochement(connection, schema: str) -> tuple:
+    """Dates de début de rapprochement réglées dans l'application
+    (Gestion ▸ Paramètres) : `(achat, vente)`, None si non réglée.
+
+    Lues dans leur propre transaction : si la table `parametres` n'existe pas
+    encore (migration V003 non jouée), la synchronisation continue sans
+    filtre au lieu d'échouer."""
+    import datetime
+
+    try:
+        with connection.transaction(), connection.cursor() as cursor:
+            cursor.execute(
+                f"SELECT cle, valeur FROM {schema}.parametres WHERE cle IN "
+                "('rapprochement.debut_achat', 'rapprochement.debut_vente')")
+            valeurs = {ligne[0]: ligne[1] for ligne in cursor.fetchall()}
+    except Exception as exc:
+        logger.warning("Dates de début de rapprochement indisponibles "
+                       "(migration V003 exécutée ?) : %s", exc)
+        return None, None
+
+    def _date(cle):
+        try:
+            return datetime.date.fromisoformat((valeurs.get(cle) or "")[:10])
+        except ValueError:
+            return None
+    return _date("rapprochement.debut_achat"), _date("rapprochement.debut_vente")
+
+
 def main() -> None:
     configure_logging()
     args = parametres()
@@ -236,6 +264,7 @@ def main() -> None:
         database=args.pg_database,
         user=args.pg_user or identite_connexion(workspace),
     ) as connection:
+        debut_achat, debut_vente = dates_debut_rapprochement(connection, args.pg_schema)
         try:
             with connection.transaction(), connection.cursor() as cursor:
                 cursor.execute(
@@ -370,13 +399,24 @@ def main() -> None:
                             SELECT 1 FROM {args.pg_schema}.base_desadv d
                             WHERE upper(d.numero_bl) = upper(b2.numero_bl)
                               AND d.sens = b2.sens AND d.actif = true
+                              -- Début de rapprochement (Gestion ▸ Paramètres) :
+                              -- les avis intégrés avant cette date sont ignorés.
+                              AND (
+                                (d.integrationdate IS NULL AND d.issuedatetime IS NULL)
+                                OR COALESCE(d.integrationdate, d.issuedatetime::date)
+                                   >= COALESCE(
+                                        CASE d.sens WHEN 'ACHAT' THEN %(debut_achat)s::date
+                                                    ELSE %(debut_vente)s::date END,
+                                        '-infinity'::date)
+                              )
                           )
                         ) AS rapproche
                       FROM {args.pg_schema}.suivi_bl b2
                     ) x
                     WHERE b.id_bl = x.id_bl
                       AND b.desadv_rapproche IS DISTINCT FROM x.rapproche
-                    """
+                    """,
+                    {"debut_achat": debut_achat, "debut_vente": debut_vente},
                 )
                 metrics["reconciled_changed"] = cursor.rowcount
                 cursor.execute(

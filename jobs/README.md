@@ -1,7 +1,7 @@
 # Jobs Lakeflow — BLDEMAT-SCAN
 
-Six tâches, à créer dans l'interface Databricks (Lakeflow Jobs ▸ Create job,
-tâche « Notebook » sur compute **serverless**). Les six scripts sont des
+Cinq tâches, à créer dans l'interface Databricks (Lakeflow Jobs ▸ Create job,
+tâche « Notebook » sur compute **serverless**). Les cinq scripts sont des
 **notebooks Databricks au format source** : dans un dossier Git, ils
 apparaissent sans extension (`jobs/traitement_scans`) et s'exécutent tels
 quels, sans conversion. Il n'y a **ni bundle, ni notification** : la solution
@@ -14,10 +14,14 @@ sans changement de la solution d'origine.
 |---|---|---|
 | `ingestion_scans.py` | Relève la boîte de scan via **Microsoft Graph**, contrôle chaque pièce jointe (expéditeur, alias → sens, octets `%PDF-`, taille, nombre de pages) et la dépose dans `scans_recus`. Aucune analyse. | `*/10 * * * *` |
 | `traitement_scans.py` | **Découpe** le scan s'il contient plusieurs bordereaux (lecture page par page, puis règles de `segmentation.py`) ; pour chaque bordereau, appelle le modèle vision sur toutes ses pages ensemble et applique la règle de décision : création automatique du BL, ou mise en validation humaine avec le motif. Un découpage douteux part en confirmation humaine. | `5-59/10 * * * *` |
-| `sync_referentiels_erp.py` | Historise le staging Delta, synchronise tiers et DESADV achat par lots (avec `statut_edi` issu de `messagestate`), gère renommages/inactivations et recalcule le rapprochement BL ⇄ DESADV dans les deux sens. | quotidienne, 05h30 |
-| `rapports_activite.py` | Produit les rapports d'activité PDF **échus** (journalier de la veille, plus hebdo/mensuel/trimestriel/annuel dès qu'ils se clôturent), analyse rédigée par le modèle comprise. | quotidienne, 03h30 |
+| `sync_referentiels_erp.py` | Historise le staging Delta, synchronise tiers et DESADV achat par lots , gère renommages/inactivations et recalcule le rapprochement BL ⇄ DESADV dans les deux sens. | quotidienne, 05h30 |
 | `maintenance.py` | Brouillons interrompus, exécutions de job restées `STARTED`, **verrous de validation oubliés**, **analyses interrompues** (`EN_ANALYSE` → `RECU`) et **purge du PDF source** des scans terminés. | quotidienne, 04h00 |
 | `simulation_donnees.py` | Génère ou supprime un jeu de données de simulation identifié par préfixe. **Ne pas planifier** : à lancer à la demande. | à la demande |
+
+`ingestion_scans` et `traitement_scans` ne contiennent plus de logique : ils
+préparent la connexion puis appellent `bl_core.pipeline` — le même code que les
+boutons **« Relever la boîte de scan »** et **« Analyser les scans en
+attente »** de l'application (Suivi des scans).
 
 Le pipeline est volontairement **coupé en deux** : on peut relancer l'analyse
 d'un scan sans retoucher à la boîte mail, et une panne de l'endpoint de modèle
@@ -34,6 +38,17 @@ doit être déposé **dans le même dossier** que les scripts dans l'espace de
 travail.
 
 ## Paramètres (job parameters)
+
+**Priorité d'un réglage** : (1) la valeur réglée dans l'application, Gestion ▸
+Paramètres ; (2) le paramètre du job ; (3) `parametres_locaux.json`, puis le
+défaut du code.
+
+**`parametres_locaux.json`** — pour ne plus jamais modifier le code d'un job
+dans l'espace de travail. Copier `parametres_locaux.exemple.json` sous ce nom,
+dans ce dossier, et y inscrire ce qui est propre à l'environnement (`pg_host`,
+`graph_tenant_id`, `graph_client_id`, `boite_scan`…). Le fichier est dans
+`.gitignore` : un « pull » ne le touche jamais. N'importe quel paramètre d'un
+job peut y figurer, sous le même nom.
 
 Les scripts lisent les **job parameters** de la tâche (onglet *Parameters*,
 Key/Value), via `dbutils.widgets` — pas d'`argparse`.
@@ -109,18 +124,6 @@ actif.
 Ce job est le **carburant de l'automatisation** : sans DESADV à jour, la voie de
 confiance maximale ne se déclenche jamais et tous les scans partent en
 validation.
-
-**`rapports_activite`**
-
-| Key | Exemple / défaut |
-|---|---|
-| `llm_endpoint` | `databricks-claude-opus-4-8` — **vide = rapports sans analyse rédigée** |
-| `date_reference` | *(vide = aujourd'hui)* ; `AAAA-MM-JJ` pour rattraper une nuit manquée |
-| `periodicites` | *(vide = les périodes échues)* ; ex. `MENSUEL,ANNUEL` pour forcer |
-
-Un rapport déjà présent pour une période est **remplacé** : la tâche est
-réexécutable sans produire de doublon. Un rapport en échec n'interrompt pas les
-autres ; la tâche échoue à la fin en listant les périodes concernées.
 
 **`maintenance`**
 

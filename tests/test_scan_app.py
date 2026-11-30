@@ -44,14 +44,32 @@ SCAN = {
     "analyse_le": MAINTENANT, "traite_le": None, "traite_par": None,
     "tentatives": 1, "erreur": None,
     "extraction": {"numero_bl": "BL-2026-0001", "tiers": "FRN1",
-                   "code_tiers": "", "date": "2026-07-28", "statut": "",
+                   "code_tiers": "", "date": "2026-07-28",
                    "commentaire": "", "adresse": "",
                    "plage_horaire": "08h-10h", "quai": "B15"},
 }
 
 
+def _cache(fonction):
+    """Doublure d'une lecture mise en cache : l'application appelle `.clear()`
+    dessus après une écriture."""
+    fonction.clear = lambda: None
+    return fonction
+
+
 def _stub(repository):
     r = repository
+    # Réglages : la table n'est pas interrogée dans ces tests.
+    r.lire_parametres = _cache(lambda: {})
+    r.parametres_disponibles = lambda: True
+    r.compteurs_file = _cache(lambda: {("ACHAT", "A_VALIDER"): 1,
+                                       ("ACHAT", "RECU"): 2})
+    r.sauver_ecran = lambda *a, **k: None
+    r.bl_issus_du_lot = lambda i: pd.DataFrame(columns=[
+        "id_bl", "numero_bl", "nom_fournisseur", "origine", "modifie_par",
+        "modifie_le", "est_supprime"])
+    r.bl_existant = lambda numero, type_operation: None
+    r.segments_du_lot = lambda i: pd.DataFrame()
     r.maintenant_local = lambda: MAINTENANT
     r.lister_gestionnaires = lambda: ["appro 1"]
     r.lister_tiers = lambda t: ["S-001 : FRN1"]
@@ -65,13 +83,17 @@ def _stub(repository):
     r.bls_desadv_pour_tiers = lambda nom, sens: []
     r.lister_ecrans = lambda u, v: pd.DataFrame(columns=["nom", "est_defaut", "etat"])
     r.lire_referentiel = lambda nom, filtres=None: pd.DataFrame({"code_quai": ["B15"]})
-    r.lire_bl_pour_dashboard = lambda dmin=None, dmax=None: pd.DataFrame({
-        "type_operation": ["RECEPTION"], "statut_bl": ["0"],
-        "nom_fournisseur": ["S-001 : FRN1"], "date_reception": [AJD],
-        "plage_horaire": ["08h-10h"]})
-    r.lire_desadv = (lambda **k: pd.DataFrame(columns=[
-        "numero_bl", "nom_fournisseur", "issuedatetime", "integrationdate",
-        "statut_edi"]))
+    r.lire_desadv = (lambda *a, **k: pd.DataFrame(columns=[
+        "numero_bl", "nom_fournisseur", "issuedatetime", "integrationdate"]))
+    r.fraicheur_desadv = lambda sens: {"integration": None, "creation": None}
+    r.lire_ecarts = lambda *a, **k: (pd.DataFrame(), pd.DataFrame())
+    r.rechercher_bl = lambda **k: (pd.DataFrame(columns=[
+        "id_bl", "numero_bl", "date_reception", "plage_horaire",
+        "nom_fournisseur", "quai_reception", "type_operation", "comment_bl",
+        "saisie_par", "saisie_le", "est_supprime", "desadv_rapproche",
+        "version"]), 0)
+    r.photos_pour_bls = lambda ids: {}
+    r.stats_bl = lambda **k: {"total": 0, "pages": 0}
     r.lister_scans = lambda **k: pd.DataFrame([SCAN])
     r.telecharger_scan = lambda i: {**SCAN, "contenu": _pdf(3)}
     r.stats_scans = lambda depuis: {"TRAITE_AUTO": 12, "A_VALIDER": 1,
@@ -80,7 +102,7 @@ def _stub(repository):
     r.dernier_scan_recu = lambda: MAINTENANT
     r.verrouiller_scan = lambda i, u, m=60: True
     r.liberer_scan = lambda i: None
-    r.rouvrir_decoupage = lambda i, u: ""
+    r.rouvrir_decoupage = lambda i, u, supprimer_bl=False: ""
 
 
 def _app(vue, **etat):
@@ -97,19 +119,115 @@ def _app(vue, **etat):
 
 
 def test_demarrage_et_navigation():
-    at = _app("Tableau de bord")
-    labels = [b.label for b in at.button]
-    # Les vues du pipeline ont remplacé l'archivage par lots.
-    assert any("Scans à valider" in (l or "") for l in labels), labels
-    assert any("Scans reçus" in (l or "") for l in labels), labels
-    assert not any("Archivage" in (l or "") for l in labels), labels
-    print("OK : navigation du pipeline")
+    """La navigation suit le travail : ce qui attend une décision d'abord.
+    Tableau de bord et rapports ont été retirés ; Gestion est une seule vue."""
+    at = _app("Scans à valider (achat)")
+    labels = [b.label or "" for b in at.button if (b.key or "").startswith("nav_")]
+    assert labels[0].startswith("🧾") and "Scans à valider" in labels[0], labels
+    # La pastille annonce ce qui attend une décision.
+    assert labels[0].rstrip().endswith("1"), labels
+    assert any("Suivi des scans" in l for l in labels), labels
+    assert sum("Gestion" in l for l in labels) == 1, labels
+    for retire in ("Tableau de bord", "Rapports", "Fournisseurs", "Qualité IA"):
+        assert not any(retire in l for l in labels), (retire, labels)
+    print("OK : navigation orientée travail")
+
+
+def test_toutes_les_vues_s_affichent():
+    """Aucune vue ne doit lever d'exception à l'ouverture."""
+    for vue in ("Scans à valider (achat)", "Scans à valider (vente)",
+                "BL réception", "BL expédition", "DESADV achat", "DESADV vente",
+                "Rapprochement achat", "Rapprochement vente", "Scans reçus",
+                "Gestion"):
+        at = _app(vue)
+        assert not at.error, (vue, [e.value for e in at.error])
+
+
+def test_gestion_regroupe_les_referentiels_en_onglets():
+    at = _app("Gestion")
+    libelles = [str(o.content) for o in at.button_group[0].options]
+    for attendu in ("Fournisseurs", "Clients", "Gestionnaires", "Portefeuilles",
+                    "Quais", "Adresses", "Sites logistiques", "PLA", "Rôles",
+                    "Qualité IA", "Paramètres"):
+        assert any(attendu in l for l in libelles), (attendu, libelles)
+    at = _app("Gestion", gestion_onglet="⚙️ Paramètres")
+    etiquettes = ([w.label for w in at.date_input] + [w.label for w in at.toggle]
+                  + [w.label for w in at.number_input])
+    assert "Début du rapprochement — achat" in etiquettes, etiquettes
+    assert "Début du rapprochement — vente" in etiquettes, etiquettes
+    assert any("Enregistrer les paramètres" in (b.label or "") for b in at.button)
+
+
+def test_enregistrer_un_parametre():
+    """Une date de début de rapprochement est validée puis enregistrée ; une
+    valeur revenue à son défaut retire le réglage."""
+    from bl_core import parametres, repository
+    _stub(repository)
+    ecrits, retires = {}, []
+    repository.lire_parametres = _cache(lambda: dict(ecrits))
+    repository.ecrire_parametre = lambda c, v, u: ecrits.__setitem__(c, v)
+    repository.supprimer_parametre = lambda c: (retires.append(c), ecrits.pop(c, None))
+    try:
+        modifiees = parametres.enregistrer(
+            {"rapprochement.debut_achat": datetime.date(2026, 9, 1),
+             "pipeline.multi_bl_auto": False, "pipeline.dpi": "150"}, "admin@x")
+        assert set(modifiees) == {"rapprochement.debut_achat",
+                                  "pipeline.multi_bl_auto", "pipeline.dpi"}
+        assert ecrits["rapprochement.debut_achat"] == "2026-09-01"
+        assert ecrits["pipeline.multi_bl_auto"] == "false"
+        from bl_core.config import get_settings
+        assert get_settings().rapprochement_debut_achat == datetime.date(2026, 9, 1)
+        assert get_settings().scan_multi_bl_auto is False
+        # Valeur vide = retour au défaut : la clé est retirée.
+        parametres.enregistrer({"rapprochement.debut_achat": "",
+                                "pipeline.multi_bl_auto": ""}, "admin@x")
+        assert "rapprochement.debut_achat" in retires
+        assert get_settings().rapprochement_debut_achat is None
+        assert get_settings().scan_multi_bl_auto is True
+        # Contrôle croisé : un scan ne peut pas être plus court qu'un bordereau.
+        try:
+            parametres.enregistrer({"pipeline.max_pages_lot": "10"}, "admin@x")
+        except ValueError as exc:
+            assert "inférieur" in str(exc)
+        else:
+            raise AssertionError("incohérence acceptée")
+    finally:
+        ecrits.clear()
+        parametres.appliquer()
+
+
+def test_lancer_le_pipeline_est_reserve():
+    """Les boutons de lancement n'apparaissent que pour un administrateur
+    métier ou un opérateur désigné."""
+    def boutons(roles, operateurs=""):
+        from bl_core import rbac, repository
+        from bl_core.config import get_settings
+        _stub(repository)
+        os.environ["BL_RBAC_MODE"] = "strict"
+        os.environ["BL_PIPELINE_OPERATEURS"] = operateurs
+        get_settings.cache_clear()
+        repository.roles_utilisateur = lambda u: roles
+        try:
+            at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
+                                   default_timeout=30)
+            at.session_state["nav_vue"] = "Scans reçus"
+            at.run()
+            assert not at.exception, at.exception
+            return [b.label or "" for b in at.button]
+        finally:
+            os.environ["BL_RBAC_MODE"] = "disabled"
+            os.environ["BL_PIPELINE_OPERATEURS"] = ""
+            get_settings.cache_clear()
+    assert not any("Relever la boîte" in l for l in boutons(["APPROS"]))
+    assert any("Relever la boîte" in l for l in boutons(["ADMIN_METIER"]))
+    assert any("Analyser les scans" in l
+               for l in boutons(["APPROS"], "appro@emotors.com"))
 
 
 def test_file_des_scans_a_valider():
     at = _app("Scans à valider (achat)")
-    labels = {m.label: m.value for m in at.metric}
-    assert labels.get("Scans à valider") == "1", labels
+    # Ce qui n'est pas encore analysé est annoncé, pour ne pas le chercher.
+    assert "2 scan(s) en attente d'analyse" in " ".join(i.value for i in at.info)
     # Sans sélection, l'écran guide l'utilisateur plutôt que d'afficher des
     # actions inertes (même convention que les vues BL).
     captions = " ".join(c.value or "" for c in at.caption)
@@ -125,7 +243,7 @@ def test_ecran_de_validation_prerempli():
     assert "BL-2026-0001" in valeurs, valeurs
     labels = [b.label for b in at.button]
     for attendu in ("Créer le BL", "Écarter", "Rendre à la file",
-                    "Relancer l'analyse"):
+                    "Relancer la lecture"):
         assert any(attendu in (l or "") for l in labels), (attendu, labels)
     # Le motif de la validation est expliqué au gestionnaire.
     textes = " ".join(w.value for w in at.warning)
@@ -141,7 +259,9 @@ def test_supervision_du_pipeline():
     captions = " ".join(c.value or "" for c in at.caption)
     assert "Taux d'automatisation" in captions
     # Le journal est sélectionnable : une ligne choisie ouvre ses pages.
-    assert "Sélectionnez une ligne pour voir les pages du scan." in captions
+    assert "Sélectionnez une ligne pour voir les pages du scan" in captions
+    # Les statuts sont lisibles, pas des codes.
+    assert "🟠 À valider" in list(at.dataframe[0].value["etat"])
     print("OK : supervision du pipeline")
 
 
@@ -215,9 +335,8 @@ def _bouton(at, fragment):
 
 def test_un_lot_a_decouper_figure_dans_la_file():
     at = _app_lot()
-    labels = {m.label: m.value for m in at.metric}
-    assert labels.get("Scans à valider") == "2", labels
     grille = at.dataframe[0].value
+    assert len(grille) == 2
     assert list(grille["nature"]) == ["📄 BL à valider", "✂️ Lot à découper"]
 
 
@@ -289,7 +408,8 @@ def test_bordereau_issu_dun_lot_peut_rouvrir_le_decoupage():
     repository.lister_scans = lambda **k: pd.DataFrame([fils])
     repository.telecharger_scan = lambda i: {**fils, "contenu": _pdf(2)}
     rouverts = []
-    repository.rouvrir_decoupage = lambda i, u: rouverts.append((i, u)) or ""
+    repository.rouvrir_decoupage = (
+        lambda i, u, supprimer_bl=False: rouverts.append((i, u, supprimer_bl)) or "")
     at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
                            default_timeout=30)
     at.session_state["nav_vue"] = "Scans à valider (achat)"
@@ -298,7 +418,8 @@ def test_bordereau_issu_dun_lot_peut_rouvrir_le_decoupage():
     assert not at.exception, at.exception
     assert "Bordereau 2 sur 3" in " ".join(c.value or "" for c in at.caption)
     _bouton(at, "Revoir le découpage du lot").click().run()
-    assert rouverts == [(9, "appro@emotors.com")]
+    # Aucun BL n'est sorti du lot : réouverture directe, sans suppression.
+    assert rouverts == [(9, "appro@emotors.com", False)]
     assert at.session_state["scan_ouvert"] == 9         # on bascule sur le lot
 
 
@@ -320,6 +441,64 @@ def test_supervision_distingue_scans_et_bordereaux():
     captions = " ".join(c.value or "" for c in at.caption)
     assert "75 %" in captions            # 6 sur 8 bordereaux (lots découpés exclus)
     assert "3 scan(s) contenaient plusieurs bordereaux" in captions
+
+
+def test_un_numero_deja_pris_propose_de_joindre_les_pages():
+    """Option C : le morceau porte le numéro d'un BL existant — on propose
+    d'ajouter ses pages à ce BL plutôt que de buter sur le doublon."""
+    from bl_core import repository
+    _stub(repository)
+    repository.numero_bl_disponible = lambda n, t=None: False
+    repository.bl_existant = lambda numero, type_operation: {
+        "id_bl": "bl-1", "numero_bl": "BL-2026-0001",
+        "nom_fournisseur": "S-001 : FRN1", "est_supprime": False, "nb_pages": 2}
+    ajouts = []
+    repository.ajouter_pages_au_bl = (
+        lambda scan_id, id_bl, pages, u: ajouts.append((scan_id, id_bl, len(pages), u))
+        or len(pages))
+    at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
+                           default_timeout=30)
+    at.session_state["nav_vue"] = "Scans à valider (achat)"
+    at.session_state["scan_ouvert"] = 7
+    at.run()
+    assert not at.exception, at.exception
+    assert _bouton(at, "Créer le BL").disabled           # le numéro est pris
+    _bouton(at, "Ajouter ces pages au BL").click().run()
+    assert not at.exception, at.exception
+    assert ajouts == [(7, "bl-1", 3, "appro@emotors.com")]
+    assert "scan_ouvert" not in at.session_state
+
+
+def test_rouvrir_un_lot_dont_des_bl_existent_demande_confirmation():
+    """Option A : les BL à supprimer sont listés, et rien n'est supprimé sans
+    la case de confirmation."""
+    from bl_core import repository
+    _stub(repository)
+    fils = {**SCAN, "id": 101, "id_parent": 9, "page_debut": 3, "page_fin": 4,
+            "decoupage": {"rang": 2, "total": 3}}
+    repository.lister_scans = lambda **k: pd.DataFrame([fils])
+    repository.telecharger_scan = lambda i: {**fils, "contenu": _pdf(2)}
+    repository.bl_issus_du_lot = lambda i: pd.DataFrame([{
+        "id_bl": "bl-1", "numero_bl": "8402002398", "nom_fournisseur": "S-001 : FRN1",
+        "origine": "SCAN_AUTO", "modifie_par": None, "modifie_le": None,
+        "est_supprime": False}])
+    rouverts = []
+    repository.rouvrir_decoupage = (
+        lambda i, u, supprimer_bl=False: rouverts.append((i, supprimer_bl)) or "")
+    at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
+                           default_timeout=30)
+    at.session_state["nav_vue"] = "Scans à valider (achat)"
+    at.session_state["scan_ouvert"] = 101
+    at.run()
+    _bouton(at, "Revoir le découpage du lot").click().run()
+    assert not at.exception, at.exception
+    assert rouverts == []                                 # rien sans confirmation
+    assert "supprimé définitivement" in " ".join(w.value for w in at.warning)
+    # Le bouton reste inerte tant que la case n'est pas cochée. (La suite — la
+    # suppression elle-même — est vérifiée sur une vraie base dans
+    # test_scan_lots_base : AppTest ne rejoue pas une boîte de dialogue.)
+    assert _bouton(at, "Supprimer et redécouper").disabled
+    assert any("suppression définitive" in c.label for c in at.checkbox)
 
 
 if __name__ == "__main__":

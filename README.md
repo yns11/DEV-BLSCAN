@@ -31,17 +31,16 @@ Copieur ──mail──▶ Boîte M365 ──Graph──▶ ingestion_scans ─
 ## Contenu
 
 - `src/app_administration` : **l'unique application**. Validation contrôlée des
-  scans douteux (pages du scan en grand avec zoom/rotation, champs pré-remplis
-  par l'IA, contrôle d'unicité en direct, verrou de prise en charge),
-  supervision du pipeline, dépôt manuel de PDF en repli, tableau de bord,
-  rapports d'activité PDF (journalier → annuel), vues BL, DESADV, rapprochement
-  BL/DESADV, référentiels, audit, qualité IA et rôles.
+  scans douteux (pages en grand, champs pré-remplis par l'IA), découpage des
+  scans de plusieurs bordereaux, suivi du pipeline et **lancement à la demande**
+  de la relève et de l'analyse, vues BL, avis d'expédition et rapprochement,
+  et une vue Gestion à onglets : référentiels, rôles, qualité IA, **paramètres**.
 - `shared/bl_core` : cœur partagé par l'app **et** les jobs — configuration,
   RBAC, transactions, repository, client Microsoft Graph, **règle de décision**,
-  rasterisation des scans, extraction IA, rapports, PDF, design
+  rasterisation des scans, extraction IA, **pipeline partagé**, réglages, PDF, design
   system.
 - `jobs` : `ingestion_scans` (relève la boîte), `traitement_scans` (analyse et
-  décide), plus la synchronisation ERP, les rapports, la maintenance et le
+  décide), plus la synchronisation ERP, la maintenance et le
   générateur de données de simulation (`jobs/README.md`).
 - `sql/migrations` : `V001__baseline_scan.sql`, baseline consolidée du schéma
   `bl_scan`, puis `V002__scans_multi_bl.sql` (lots de plusieurs bordereaux) ;
@@ -89,9 +88,9 @@ automatiquement ou validés par un gestionnaire.
   ne sont **jamais mises en cache**.
 - **L'IA n'est jamais bloquante** : endpoint absent ou en échec, le pipeline
   continue — tous les scans partent simplement en validation sans
-  pré-remplissage, et les rapports sont produits sans l'analyse rédigée.
+  pré-remplissage.
 - **Aucune notification Teams** : la fonctionnalité a été retirée. Le suivi se
-  fait dans l'application (Scans à valider, Scans reçus, rapports).
+  fait dans l'application (Scans à valider, Suivi des scans).
 - **Les modules métier de `bl_core` s'importent sans Streamlit**, ce qui permet
   aux tâches Lakeflow de réutiliser le même code que l'application
   (`cache.py` bascule sur `lru_cache` hors application). Deux exceptions

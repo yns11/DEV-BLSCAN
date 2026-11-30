@@ -1,7 +1,7 @@
 """Accès mutualisé à l'endpoint de model serving Databricks.
 
 Un seul endroit sait parler au modèle : `extraction.py` (vision, lecture des
-BL) et `rapports.py` (texte, analyse d'activité) s'appuient tous deux dessus.
+BL) s'appuie dessus ; `completer` reste disponible pour un usage texte.
 L'authentification est celle du runtime de l'app — aucun jeton en dur.
 
 Le décodage de la réponse accepte les deux formats rencontrés en production :

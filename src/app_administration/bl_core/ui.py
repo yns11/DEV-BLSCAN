@@ -374,7 +374,6 @@ def show_flash() -> None:
 
 # Réexport : la fonction vit dans `repository`, pour rester accessible aux
 # tâches Lakeflow qui n'ont pas Streamlit installé.
-libelle_statut = repository.libelle_statut
 
 
 def afficher_miniatures(pages: list[bytes]) -> None:

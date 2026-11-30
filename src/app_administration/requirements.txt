@@ -15,11 +15,11 @@ numpy==1.26.4
 # sans le déclarer (« pyarrow requires NumPy 2.0 or newer »), et pyarrow >= 17
 # est refusé par databricks-sql-connector 3.4.0, lui aussi préinstallé.
 pyarrow==16.1.0
-# Importé directement (heatmaps du tableau de bord). Streamlit 1.49.1 EXCLUT
-# explicitement 5.4.0 et 5.4.1 (altair!=5.4.0,!=5.4.1) : les épingler rend le
-# déploiement impossible (ResolutionImpossible).
+# Tiré par Streamlit, plus importé directement. Reste épinglé pour que le
+# déploiement soit reproductible : Streamlit 1.49.1 EXCLUT 5.4.0 et 5.4.1
+# (altair!=5.4.0,!=5.4.1), les épingler rendrait le déploiement impossible.
 altair==5.5.0
-# Export PDF des BL et rendu des rapports d'activité.
+# Export PDF des BL.
 fpdf2==2.8.7
 # Rasterisation du PDF des scans. Wheel binaire autonome, aucun binaire
 # système à installer (pas de poppler).

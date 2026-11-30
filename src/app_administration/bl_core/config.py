@@ -12,6 +12,7 @@ donc pas dans app.yaml.
 
 from __future__ import annotations
 
+import datetime
 import os
 import re
 from dataclasses import dataclass
@@ -45,6 +46,17 @@ def _bool(name: str, default: bool) -> bool:
     raise RuntimeError(f"{name} doit valoir true ou false (reçu : {valeur!r}).")
 
 
+def _date(name: str):
+    """Date ISO (AAAA-MM-JJ) ou None si la variable est vide."""
+    valeur = os.environ.get(name, "").strip()
+    if not valeur:
+        return None
+    try:
+        return datetime.date.fromisoformat(valeur[:10])
+    except ValueError as exc:
+        raise RuntimeError(f"{name} doit être une date AAAA-MM-JJ.") from exc
+
+
 def _csv(name: str) -> tuple[str, ...]:
     return tuple(
         value.strip().lower()
@@ -73,6 +85,26 @@ class Settings:
     scan_alias_vente: str
     scan_expediteurs_autorises: tuple[str, ...]
     scan_retention_pdf_jours: int
+    scan_dpi: int
+    scan_max_scans: int
+    scan_max_messages: int
+    scan_max_octets_pdf: int
+    # Boîte de scan (Microsoft Graph) : utilisée par le job d'ingestion et par
+    # la relève lancée depuis l'application.
+    graph_tenant_id: str
+    graph_client_id: str
+    scan_boite: str
+    scan_dossier_traites: str
+    scan_dossier_rejetes: str
+    secret_scope: str
+    secret_cle_client: str
+    # Rapprochement BL / avis d'expédition : seuls les avis intégrés à partir
+    # de ces dates sont pris en compte (None = tous).
+    rapprochement_debut_achat: object
+    rapprochement_debut_vente: object
+    # Personnes autorisées à lancer le pipeline depuis l'application, en plus
+    # des administrateurs métier.
+    pipeline_operateurs: tuple[str, ...]
     scan_verrou_minutes: int
     rbac_mode: str
     bootstrap_admins: tuple[str, ...]
@@ -174,6 +206,21 @@ def get_settings() -> Settings:
         scan_alias_vente=scan_alias_vente,
         scan_expediteurs_autorises=_csv("BL_SCAN_EXPEDITEURS"),
         scan_retention_pdf_jours=scan_retention,
+        scan_dpi=_int("BL_SCAN_DPI", 150, 72, 400),
+        scan_max_scans=_int("BL_SCAN_MAX_SCANS", 40, 1, 500),
+        scan_max_messages=_int("BL_SCAN_MAX_MESSAGES", 50, 1, 500),
+        scan_max_octets_pdf=_int("BL_SCAN_MAX_OCTETS_PDF", 41_943_040,
+                                 100_000, 209_715_200),
+        graph_tenant_id=os.environ.get("BL_GRAPH_TENANT_ID", "").strip(),
+        graph_client_id=os.environ.get("BL_GRAPH_CLIENT_ID", "").strip(),
+        scan_boite=os.environ.get("BL_SCAN_BOITE", "").strip(),
+        scan_dossier_traites=os.environ.get("BL_SCAN_DOSSIER_TRAITES", "Traites").strip() or "Traites",
+        scan_dossier_rejetes=os.environ.get("BL_SCAN_DOSSIER_REJETES", "Rejetes").strip() or "Rejetes",
+        secret_scope=os.environ.get("BL_SECRET_SCOPE", "bldemat_scan").strip(),
+        secret_cle_client=os.environ.get("BL_SECRET_CLE_CLIENT", "graph_client_secret").strip(),
+        rapprochement_debut_achat=_date("BL_RAPPROCHEMENT_DEBUT_ACHAT"),
+        rapprochement_debut_vente=_date("BL_RAPPROCHEMENT_DEBUT_VENTE"),
+        pipeline_operateurs=_csv("BL_PIPELINE_OPERATEURS"),
         scan_verrou_minutes=scan_verrou,
         rbac_mode=rbac_mode,
         bootstrap_admins=_csv("BL_BOOTSTRAP_ADMINS"),

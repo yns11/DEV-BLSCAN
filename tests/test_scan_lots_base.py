@@ -11,6 +11,7 @@ Ignoré par défaut. Pour le lancer, sur une base JETABLE dont le nom contient
         python -m pytest tests/test_scan_lots_base.py
 """
 import datetime
+import importlib
 import os
 import sys
 import types
@@ -114,7 +115,8 @@ def _pdf(textes):
 
 def test_un_lot_devient_trois_bordereaux_en_base(env):
     psycopg = env
-    import traitement_scans as job
+    from bl_core import pipeline as job
+    importlib.reload(job)
     from bl_core import decision, extraction, repository, scan_pdf, segmentation
 
     A, B, C = PREFIXE + "A1", PREFIXE + "B2", PREFIXE + "C3"
@@ -173,10 +175,142 @@ def test_un_lot_devient_trois_bordereaux_en_base(env):
     # Rejouer le job ne crée rien de plus.
     assert job.traiter_la_file(repository, modules, 150, max_scans=20)["scans"] == 0
 
-    # Un BL existe déjà : le découpage ne peut plus être défait.
+    # Un BL existe déjà : pas de réouverture sans accord explicite.
     assert "déjà été créé" in repository.rouvrir_decoupage(parent, "appro@essai")
     # Le PDF de chaque fils ne contient que ses pages.
     restant = repository.lister_scans(statuts=["A_VALIDER"])
     restant = restant[restant["id_parent"] == parent]
     assert scan_pdf.compter_pages(
         repository.telecharger_scan(int(restant["id"].iloc[0]))["contenu"]) == 2
+
+    # --- Option C : le 3e morceau rejoint un BL existant -------------------
+    id_fils = int(restant["id"].iloc[0])
+    cible = repository.bl_existant(A, repository.TYPE_RECEPTION)
+    assert cible is not None and cible["nb_pages"] == 2 and not cible["est_supprime"]
+    assert repository.bl_existant(PREFIXE + "INCONNU", repository.TYPE_RECEPTION) is None
+    pages_fils = scan_pdf.rasteriser(repository.telecharger_scan(id_fils)["contenu"])
+    assert repository.ajouter_pages_au_bl(
+        id_fils, cible["id_bl"], pages_fils, "appro@essai") == 2
+    assert repository.bl_existant(A, repository.TYPE_RECEPTION)["nb_pages"] == 4
+    with psycopg.connect(DSN) as cx:
+        assert cx.execute(
+            "SELECT statut, id_bl FROM bl_scan.scans_recus WHERE id = %s",
+            (id_fils,)).fetchone() == ("VALIDE", cible["id_bl"])
+        # Les pages ajoutées suivent les pages d'origine, sans trou ni doublon.
+        assert [i for i, in cx.execute(
+            "SELECT index_page FROM bl_scan.pieces_jointes_bl WHERE id_bl = %s "
+            "ORDER BY index_page", (cible["id_bl"],)).fetchall()] == [0, 1, 2, 3]
+    with pytest.raises(ValueError, match="plus à valider"):
+        repository.ajouter_pages_au_bl(id_fils, cible["id_bl"], pages_fils, "x@essai")
+
+    # --- Option A : rouvrir le lot alors que des BL en sont sortis ----------
+    issus = repository.bl_issus_du_lot(parent)
+    assert sorted(issus["numero_bl"]) == [A, B]
+    id_b = issus[issus["numero_bl"] == B]["id_bl"].iloc[0]
+    # Garde-fou : un BL retouché à la main n'est jamais supprimé d'office.
+    repository.mettre_a_jour_bl(id_b, {"comment_bl": "vu au quai"}, "appro@essai")
+    refus = repository.rouvrir_decoupage(parent, "appro@essai", supprimer_bl=True)
+    assert "modifié par appro@essai" in refus
+    with psycopg.connect(DSN) as cx:
+        assert cx.execute("SELECT count(*) FROM bl_scan.suivi_bl WHERE numero_bl "
+                          "LIKE %s", (PREFIXE + "%",)).fetchone() == (2,)
+        assert cx.execute("SELECT statut FROM bl_scan.scans_recus WHERE id = %s",
+                          (parent,)).fetchone() == ("DECOUPE",)
+    # Supprimé depuis la vue BL, il ne bloque plus.
+    repository.supprimer_bl(id_b, "appro@essai")
+    assert repository.rouvrir_decoupage(parent, "appro@essai", supprimer_bl=True) == ""
+    with psycopg.connect(DSN) as cx:
+        assert cx.execute("SELECT count(*) FROM bl_scan.suivi_bl WHERE numero_bl "
+                          "LIKE %s", (PREFIXE + "%",)).fetchone() == (0,)
+        assert cx.execute("SELECT count(*) FROM bl_scan.scans_recus WHERE id_parent "
+                          "= %s", (parent,)).fetchone() == (0,)
+        assert cx.execute("SELECT statut FROM bl_scan.scans_recus WHERE id = %s",
+                          (parent,)).fetchone() == ("A_DECOUPER",)
+        # La suppression définitive laisse une trace dans l'historique.
+        assert cx.execute(
+            "SELECT count(*) FROM bl_scan.audit_bl WHERE evenement = "
+            "'SUPPRESSION_DEFINITIVE' AND id_bl = ANY(%s)",
+            (list(issus["id_bl"]),)).fetchone() == (2,)
+        cx.execute("DELETE FROM bl_scan.audit_bl WHERE id_bl = ANY(%s)",
+                   (list(issus["id_bl"]),))
+    # Les numéros sont de nouveau libres : le lot peut être redécoupé et recréé.
+    assert repository.numero_bl_disponible(A, repository.TYPE_RECEPTION)
+
+    # --- Un scan en erreur se remet dans la file ----------------------------
+    repository.cloturer_scan(parent, repository.STATUT_SCAN_ERREUR, erreur="essai")
+    assert repository.remettre_en_file(parent, "admin@essai") is True
+    assert repository.remettre_en_file(parent, "admin@essai") is False   # déjà en file
+    assert repository.compteurs_file().get(("ACHAT", "RECU")) == 1
+
+
+def test_reglages_et_debut_de_rapprochement(env):
+    """Les réglages enregistrés dans l'application sont lus, appliqués à la
+    configuration, et la date de début de rapprochement filtre réellement les
+    avis d'expédition — vues ET création automatique."""
+    import datetime
+
+    psycopg = env
+    from bl_core import parametres, repository
+    from bl_core.config import get_settings
+
+    importlib.reload(parametres)
+    tiers = "S-TST001 : FOURNISSEUR ESSAI"
+    ancien, recent = PREFIXE + "VIEUX", PREFIXE + "NEUF"
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute("DELETE FROM bl_scan.parametres")
+        for numero, jour in ((ancien, "2026-01-10"), (recent, "2026-06-10")):
+            cx.execute(
+                "INSERT INTO bl_scan.base_desadv (numero_bl, nom_fournisseur, sens, "
+                "source_donnee, integrationdate) VALUES (%s, %s, 'ACHAT', 'MANUEL', %s)",
+                (numero, tiers, jour))
+    try:
+        assert repository.parametres_disponibles()
+        parametres.appliquer()
+        assert repository.fournisseur_pour_bl(ancien, "ACHAT") == tiers
+
+        modifiees = parametres.enregistrer(
+            {"rapprochement.debut_achat": datetime.date(2026, 3, 1),
+             "pipeline.dpi": 300}, "admin@essai")
+        assert sorted(modifiees) == ["pipeline.dpi", "rapprochement.debut_achat"]
+        assert repository.lire_parametres() == {
+            "rapprochement.debut_achat": "2026-03-01", "pipeline.dpi": "300"}
+        assert get_settings().rapprochement_debut_achat == datetime.date(2026, 3, 1)
+        assert get_settings().scan_dpi == 300
+        assert parametres.est_personnalise("pipeline.dpi")
+        assert parametres.valeur_par_defaut("pipeline.dpi") == "150"
+
+        # L'avis intégré AVANT la date n'existe plus pour la solution…
+        assert repository.fournisseur_pour_bl(ancien, "ACHAT") is None
+        assert repository.fournisseur_pour_bl(recent, "ACHAT") == tiers
+        vus = set(repository.lire_desadv("ACHAT", numero=PREFIXE)["numero_bl"])
+        assert recent in vus and ancien not in vus
+        proposes = repository.bls_desadv_pour_tiers(tiers, "ACHAT")
+        assert recent in proposes and ancien not in proposes
+        _bl_sans, desadv_sans = repository.lire_ecarts("ACHAT", fournisseur="essai")
+        assert ancien not in set(desadv_sans["numero_bl"])
+        assert recent in set(desadv_sans["numero_bl"])
+        # …mais un avis sans aucune date (saisi à la main) reste pris en compte,
+        # et le sens VENTE n'est pas concerné.
+        assert repository.fournisseur_pour_bl(PREFIXE + "A1", "ACHAT") == tiers
+        assert get_settings().rapprochement_debut_vente is None
+
+        # Le job transmet la boîte qu'il relève, sans jamais écraser un réglage.
+        assert repository.amorcer_parametres(
+            {"boite.adresse": "scans@essai.invalid", "pipeline.dpi": "72",
+             "boite.tenant_id": ""}, "job:ingestion_scans") == 1
+        assert repository.lire_parametres()["pipeline.dpi"] == "300"
+        assert repository.lire_parametres()["boite.adresse"] == "scans@essai.invalid"
+        parametres.appliquer()
+        assert get_settings().scan_boite == "scans@essai.invalid"
+
+        # Revenir à la valeur par défaut retire le réglage.
+        parametres.enregistrer({"rapprochement.debut_achat": "", "pipeline.dpi": ""},
+                               "admin@essai")
+        assert "pipeline.dpi" not in repository.lire_parametres()
+        assert get_settings().scan_dpi == 150
+        assert repository.fournisseur_pour_bl(ancien, "ACHAT") == tiers
+    finally:
+        with psycopg.connect(DSN, autocommit=True) as cx:
+            cx.execute("DELETE FROM bl_scan.parametres")
+        parametres.appliquer()
+

@@ -82,22 +82,17 @@ def test_les_modules_du_job_simportent_sans_streamlit(job, modules):
         f"{job} : import impossible sans Streamlit\n{resultat.stderr}")
 
 
-def test_le_libelle_de_statut_est_accessible_sans_streamlit():
-    """La fonction dont l'absence a cassé le job : elle doit vivre hors de
-    `ui`, tout en restant réexportée pour l'application."""
+def test_le_pipeline_et_les_reglages_simportent_sans_streamlit():
+    """`pipeline` et `parametres` sont partagés par l'application ET les jobs :
+    ils ne doivent jamais dépendre de Streamlit, ni les libellés de statut
+    qu'ils utilisent."""
     resultat = _sans_streamlit("""
-        from bl_core import repository
-        assert repository.libelle_statut("1") == "✅ OK"
-        assert repository.libelle_statut("0") == "🟥 EDI NOK"
+        from bl_core import parametres, pipeline, repository
+        assert repository.libelle_statut_scan("A_VALIDER") == "🟠 À valider"
+        assert callable(pipeline.relever_boite) and callable(pipeline.analyser_la_file)
+        assert parametres.PAR_CLE["rapprochement.debut_achat"].type == parametres.DATE
     """)
     assert resultat.returncode == 0, resultat.stderr
-
-
-def test_ui_reste_le_point_dentree_de_lapplication():
-    """Le réexport ne doit pas être cassé : l'app appelle ui.libelle_statut."""
-    sys.path.insert(0, f"{ROOT}/shared")
-    from bl_core import repository, ui
-    assert ui.libelle_statut is repository.libelle_statut
 
 
 def test_ui_est_bien_le_module_a_ne_jamais_importer_dans_un_job():

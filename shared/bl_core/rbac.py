@@ -5,7 +5,7 @@ le pipeline (copieur -> mail -> job) et, à défaut de rapprochement certain, pa
 l'écran de validation. Il n'y a donc plus de matrice OPERATIONS_CREATION.
 
 Les RÔLES d'un utilisateur (email Databricks) sont lus dans la table
-`roles_utilisateurs` (gérée dans l'app Administration, Gestion ▸ Rôles).
+`roles_utilisateurs` (gérée dans l'application, Gestion ▸ onglet Rôles).
 La MATRICE des droits par vue est portée ici, dans le code : elle change avec
 les évolutions fonctionnelles de la solution et est donc versionnée avec elle.
 
@@ -32,15 +32,8 @@ ROLES = [ROLE_LOG, ROLE_APPROS, ROLE_ADV, ROLE_FINANCE, ROLE_ADMIN]
 AUCUN, LECTURE, MODIFICATION = "aucun", "lecture", "modification"
 _ORDRE = {AUCUN: 0, LECTURE: 1, MODIFICATION: 2}
 
-# --- App Administration : niveau par vue et par rôle (matrice RBAC ;
-# Fournisseurs et Clients sont désormais dans Gestion, droits inchangés). ---
+# --- App Administration : niveau par vue et par rôle (matrice RBAC). ---
 VUES_ADMINISTRATION = {
-    "Tableau de bord": {ROLE_APPROS: LECTURE, ROLE_ADV: LECTURE,
-                        ROLE_FINANCE: LECTURE, ROLE_ADMIN: MODIFICATION},
-    # Rapports d'activité : consultables par tous les rôles métier ;
-    # MODIFICATION = droit de (re)générer un rapport à la demande.
-    "Rapports d'activité": {ROLE_APPROS: LECTURE, ROLE_ADV: LECTURE,
-                            ROLE_FINANCE: LECTURE, ROLE_ADMIN: MODIFICATION},
     "BL réception": {ROLE_APPROS: MODIFICATION, ROLE_FINANCE: LECTURE,
                      ROLE_ADMIN: MODIFICATION},
     "DESADV achat": {ROLE_APPROS: LECTURE, ROLE_ADMIN: MODIFICATION},
@@ -60,18 +53,9 @@ VUES_ADMINISTRATION = {
     # réservé aux administrateurs.
     "Scans reçus": {ROLE_APPROS: LECTURE, ROLE_ADV: LECTURE,
                     ROLE_FINANCE: LECTURE, ROLE_ADMIN: MODIFICATION},
-    "Fournisseurs": {ROLE_ADMIN: MODIFICATION},
-    "Clients": {ROLE_ADMIN: MODIFICATION},
-
-    # « Tout le reste » du module Gestion : administrateurs métier uniquement.
-    "Gestionnaires": {ROLE_ADMIN: MODIFICATION},
-    "Portefeuilles": {ROLE_ADMIN: MODIFICATION},
-    "Quais": {ROLE_ADMIN: MODIFICATION},
-    "Adresses": {ROLE_ADMIN: MODIFICATION},
-    "Sites logistiques": {ROLE_ADMIN: MODIFICATION},
-    "PLA": {ROLE_ADMIN: MODIFICATION},
-    "Rôles": {ROLE_ADMIN: MODIFICATION},
-    "Qualité IA": {ROLE_ADMIN: MODIFICATION},
+    # Référentiels, rôles, qualité de la lecture et paramètres : une seule vue
+    # à onglets, réservée aux administrateurs métier.
+    "Gestion": {ROLE_ADMIN: MODIFICATION},
 }
 
 

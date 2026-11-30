@@ -20,7 +20,8 @@ PLAGES = (["00h-06h"] + [f"{h:02d}h-{h + 2:02d}h" for h in range(6, 20, 2)]
 
 @pytest.fixture(scope="module")
 def job():
-    """Charge jobs/traitement_scans.py en bouchonnant le SDK Databricks."""
+    """Le pipeline partagé (`bl_core.pipeline`), que le job `traitement_scans`
+    et l'application appellent tous deux."""
     for nom, attrs in (("databricks", {}),
                        ("databricks.sdk", {"WorkspaceClient": object})):
         if nom not in sys.modules:
@@ -32,8 +33,10 @@ def job():
     sys.path.insert(0, str(ROOT / "shared"))
     os.environ.setdefault("BL_ENVIRONMENT", "local")
     os.environ["BL_SCAN_AUTO_SANS_DESADV"] = "false"
-    import traitement_scans
-    return traitement_scans
+    from bl_core import pipeline
+    from bl_core.config import get_settings
+    get_settings.cache_clear()
+    return pipeline
 
 
 class Depot:

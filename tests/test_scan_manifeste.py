@@ -123,7 +123,7 @@ def test_les_jobs_trouvent_bl_core_dans_le_depot_sans_copie():
 
 
 NOTEBOOKS_JOBS = ("ingestion_scans", "traitement_scans", "sync_referentiels_erp",
-                  "rapports_activite", "maintenance", "simulation_donnees")
+                  "maintenance", "simulation_donnees")
 
 
 def test_les_scripts_de_jobs_sont_des_notebooks_format_source():
@@ -240,24 +240,24 @@ def test_tout_symbole_de_bl_core_utilise_existe_pour_de_vrai():
     utilises: dict[str, set] = {}
     for fichier in sources:
         arbre = ast.parse(fichier.read_text())
-        lies = set()
+        lies = {}                     # nom local -> module réel (alias compris)
         for noeud in ast.walk(arbre):
             if isinstance(noeud, ast.ImportFrom) and (
                     noeud.module == "bl_core"
                     or (noeud.level == 1 and noeud.module is None)):
-                lies.update(a.asname or a.name for a in noeud.names
-                            if a.name in modules)
+                lies.update({a.asname or a.name: a.name for a in noeud.names
+                             if a.name in modules})
         # Un nom réaffecté localement (variable homonyme) n'est plus le module.
         for noeud in ast.walk(arbre):
             if isinstance(noeud, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                 cibles = noeud.targets if isinstance(noeud, ast.Assign) else [noeud.target]
                 for cible in cibles:
                     if isinstance(cible, ast.Name):
-                        lies.discard(cible.id)
+                        lies.pop(cible.id, None)
         for noeud in ast.walk(arbre):
             if (isinstance(noeud, ast.Attribute) and isinstance(noeud.value, ast.Name)
                     and noeud.value.id in lies):
-                utilises.setdefault(noeud.value.id, set()).add(
+                utilises.setdefault(lies[noeud.value.id], set()).add(
                     (noeud.attr, fichier.relative_to(ROOT).as_posix()))
     assert "repository" in utilises and len(utilises["repository"]) > 50
 
@@ -283,3 +283,49 @@ def test_tout_symbole_de_bl_core_utilise_existe_pour_de_vrai():
     detail = {m: [(n, sorted(f for nom, f in utilises[m] if nom == n)) for n in noms]
               for m, noms in manquants.items()}
     assert not manquants, f"Symboles utilisés mais absents de bl_core : {detail}"
+
+
+def test_les_valeurs_locales_servent_de_defaut_aux_jobs(common, tmp_path, monkeypatch):
+    """`jobs/parametres_locaux.json` (non versionné) fournit le défaut d'un
+    paramètre : plus besoin de modifier le code d'un job pour y inscrire l'hôte
+    Lakebase ou la boîte de scan. Le paramètre du job, s'il est renseigné,
+    reste prioritaire."""
+    fichier = tmp_path / "parametres_locaux.json"
+    fichier.write_text('{"_note": "ignorée", "pg_host": "ep-essai.exemple", '
+                       '"boite_scan": "scans@essai.invalid"}', encoding="utf-8")
+    monkeypatch.setattr(common, "FICHIER_LOCAL", fichier)
+
+    class Widgets:
+        def __init__(self, saisis):
+            self.valeurs, self.saisis = {}, saisis
+
+        def text(self, nom, defaut):
+            self.valeurs[nom] = self.saisis.get(nom, defaut)
+
+        def get(self, nom):
+            return self.valeurs[nom]
+
+    specs = [("pg_host", ""), ("boite_scan", ""), ("pg_schema", "bl_scan")]
+    dbutils = types.SimpleNamespace(widgets=Widgets({}))
+    assert common.lire_parametres(dbutils, specs) == {
+        "pg_host": "ep-essai.exemple", "boite_scan": "scans@essai.invalid",
+        "pg_schema": "bl_scan"}
+    # Un paramètre saisi dans le job l'emporte ; laissé vide, le fichier s'applique.
+    dbutils = types.SimpleNamespace(widgets=Widgets({"pg_host": "ep-du-job", "boite_scan": ""}))
+    lus = common.lire_parametres(dbutils, specs)
+    assert lus["pg_host"] == "ep-du-job" and lus["boite_scan"] == "scans@essai.invalid"
+    # Fichier absent ou illisible : aucun effet, aucune erreur.
+    monkeypatch.setattr(common, "FICHIER_LOCAL", tmp_path / "absent.json")
+    assert common.parametres_locaux() == {}
+    fichier.write_text("pas du json")
+    monkeypatch.setattr(common, "FICHIER_LOCAL", fichier)
+    assert common.parametres_locaux() == {}
+
+
+def test_le_fichier_de_valeurs_locales_n_est_pas_versionne():
+    """Il contient ce qui est propre à un espace de travail : il ne doit ni
+    partir dans le dépôt (public), ni entrer en conflit lors d'un « pull »."""
+    assert "jobs/parametres_locaux.json" in (ROOT / ".gitignore").read_text()
+    assert not (ROOT / "jobs" / "parametres_locaux.json").exists()
+    exemple = (ROOT / "jobs" / "parametres_locaux.exemple.json").read_text()
+    assert "emotors" not in exemple.lower() and "themachineye" not in exemple.lower()

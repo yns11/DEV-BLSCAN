@@ -10,8 +10,16 @@
 #     (Lakebase), à ajouter dans Edit ▸ Resources avec la clé « postgres » ;
 #   * l'identité SSO de l'utilisateur (en-têtes HTTP).
 #
-# Aucun secret ici : le client secret Entra ID, lu par les jobs, vit dans le
-# secret scope Databricks « bldemat_scan ». L'application n'en utilise aucun.
+# Aucun secret ici : le client secret Entra ID vit dans le secret scope
+# Databricks « bldemat_scan ». Pour relever la boîte de scan depuis
+# l'application, donner à son service principal le droit de le lire :
+# Edit ▸ Resources ▸ Secret (scope bldemat_scan, clé graph_client_secret,
+# Can read). Aucune variable ne le référence : sans cette ressource, seul le
+# bouton « Relever la boîte » est indisponible, et il le dit.
+#
+# Les réglages métier (dates de rapprochement, découpage des lots, règles du
+# pipeline) se font dans l'application, Gestion ▸ Paramètres : une valeur
+# réglée là prime sur celles de ce fichier.
 # =============================================================================
 command: ["streamlit", "run", "app.py", "--server.headless=true"]
 env:
@@ -27,6 +35,11 @@ env:
   # pouvoir ouvrir Gestion ▸ Rôles et attribuer les droits.
   - name: BL_BOOTSTRAP_ADMINS
     value: "younes.elhachi1@emotors.com"
+  # Personnes autorisées à lancer la relève et l'analyse depuis l'application
+  # (Suivi des scans), en plus des administrateurs métier. Séparées par des
+  # virgules.
+  - name: BL_PIPELINE_OPERATEURS
+    value: "younes.elhachi1@emotors.com"
 
   # --- Base de données --------------------------------------------------------
   # Schéma DISTINCT de la solution d'origine (bl_demat) : les deux cohabitent.
@@ -38,10 +51,10 @@ env:
     value: "50"
 
   # --- Extraction IA ----------------------------------------------------------
-  # Endpoint de model serving (vision). Sert à l'écran de validation des scans
-  # ET à l'analyse rédigée des rapports d'activité. Ajouter la ressource
-  # « Serving endpoint » à l'app avec la permission « Can query ».
-  # Vide = validation en saisie manuelle, rapports sans analyse.
+  # Endpoint de model serving (vision). Sert à relancer la lecture d'un
+  # bordereau ou d'un lot, et à l'analyse lancée depuis l'application. Ajouter
+  # la ressource « Serving endpoint » à l'app avec la permission « Can query ».
+  # Vide = aucune lecture automatique depuis l'application.
   - name: BL_LLM_ENDPOINT
     value: "databricks-claude-opus-4-8"
 

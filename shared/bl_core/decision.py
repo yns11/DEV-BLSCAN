@@ -142,13 +142,11 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
 
     # --- Champs communs, quelle que soit l'issue -------------------------
     date_bl = _date_lue(infos.get("date", "")) or recu_le.date()
-    est_nok = extraction.statut_est_nok(infos.get("statut"))
     champs = {
         "numero": numero,
         "fournisseur": tiers_reconnu or "",
         "date_reception": date_bl,
         "plage_horaire": plage_horaire_de(recu_le, plages),
-        "statut_bl": "0" if est_nok else "1",   # 0 = EDI NOK, 1 = OK
         "commentaire": (infos.get("commentaire") or "").strip(),
         "date_lue": bool(_date_lue(infos.get("date", ""))),
         "fiabilite_tiers": fiabilite,
@@ -198,7 +196,7 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
             return _refuser(
                 f"Aucun avis d'expédition pour « {numero} ». Le code tiers est "
                 "reconnu, mais la création automatique sans DESADV est "
-                "désactivée (BL_SCAN_AUTO_SANS_DESADV).", CONFIANCE_CODE)
+                "désactivée (Gestion ▸ Paramètres).", CONFIANCE_CODE)
         if not champs["date_lue"]:
             return _refuser(
                 "Aucun avis d'expédition et aucune date lisible sur le scan : "

@@ -8,7 +8,7 @@
 Crée un volume réaliste de BL (5 000 par défaut) et TOUTES les lignes liées
 (fournisseurs, clients, adresses, sites logistiques, gestionnaires,
 portefeuilles, PLA, DESADV, pages scannées, audit, qualité IA)
-afin d'alimenter le tableau de bord, les rapports et les écrans de
+afin d'alimenter les écrans de
 rapprochement.
 
 Identification des données factices

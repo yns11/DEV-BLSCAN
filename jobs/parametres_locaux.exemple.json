@@ -1,0 +1,7 @@
+{
+  "_lisez_moi": "Copiez ce fichier en parametres_locaux.json (même dossier) et remplacez les valeurs. Le fichier copié n'est pas versionné : un pull ne le touche jamais. Les clés commençant par _ sont ignorées.",
+  "pg_host": "ep-xxxxxxxx.database.eu-west-1.cloud.databricks.com",
+  "graph_tenant_id": "00000000-0000-0000-0000-000000000000",
+  "graph_client_id": "00000000-0000-0000-0000-000000000000",
+  "boite_scan": "scans-bl@exemple.onmicrosoft.com"
+}
