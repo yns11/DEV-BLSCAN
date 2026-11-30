@@ -132,7 +132,7 @@ def schema():
 
     boite(xs[0], ym, ["Scan au copieur", "un bordereau", "ou une pile"], MARINE)
     boite(xs[1], ym, ["Découpage, lecture", "et rapprochement", "avec l'ERP"], MARINE)
-    boite(xs[2], yh, ["BL créé seul", "+ notification Teams"], SARCELLE)
+    boite(xs[2], yh, ["BL créé seul", "sans intervention"], SARCELLE)
     boite(xs[2], yb, ["À valider", "champs déjà remplis"], AMBRE)
     boite(xs[3], ym, ["BL consultable", "recherche, PDF,", "historique"], MARINE)
 
@@ -271,8 +271,7 @@ histoire = [
             ("PDF", "Export du BL, prêt à transmettre."),
             ("Historique", "Toutes les modifications : quoi, par qui, quand."),
             ("Modifier", "Corriger un champ du BL."),
-            ("Passer à OK", "Lever une anomalie EDI, avec un commentaire facultatif "
-                            "publié dans Teams."),
+            ("Passer à OK", "Lever une anomalie EDI."),
             ("Supprimer / Restaurer", "Une suppression est réversible ; le filtre "
                                       "« Supprimés inclus » les fait réapparaître."),
         ]),
@@ -303,9 +302,6 @@ histoire = [
     KeepTogether([
         *titre("Bon à savoir"),
         *puces([
-            "<b>Notifications Teams</b> : à chaque nouvelle réception, les "
-            "gestionnaires du portefeuille du fournisseur sont mentionnés "
-            "nommément dans le canal.",
             "Les vues et les actions proposées <b>dépendent de votre rôle</b> "
             "(approvisionnement, ADV, finance, administration). Une vue absente "
             "de votre menu n'est pas une panne.",

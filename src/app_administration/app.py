@@ -21,8 +21,8 @@ import uuid
 import altair as alt
 import pandas as pd
 import streamlit as st
-from bl_core import (extraction, notifications, pdf_bl, rapports, rbac,
-                     repository, scan_pdf, segmentation, ui)
+from bl_core import (extraction, pdf_bl, rapports, rbac, repository, scan_pdf,
+                     segmentation, ui)
 from bl_core.config import get_settings
 from bl_core.identity import get_current_user
 
@@ -54,7 +54,7 @@ NAVIGATION = [
     ("Gestion", [("🏭", "Fournisseurs"), ("🤝", "Clients"), ("👤", "Gestionnaires"),
                  ("💼", "Portefeuilles"), ("🚪", "Quais"), ("📍", "Adresses"),
                  ("🏢", "Sites logistiques"), ("📋", "PLA"), ("🔐", "Rôles"),
-                 ("🤖", "Qualité IA"), ("🔔", "Notifications")]),
+                 ("🤖", "Qualité IA")]),
 ]
 SECTION_DE_LA_VUE = {v: s for s, vues in NAVIGATION for _, v in vues}
 # Libellé affiché quand il diffère du nom interne (clés nav/RBAC/routage).
@@ -93,16 +93,6 @@ def _fermer_scan_ouvert() -> None:
             repository.liberer_scan(int(ouvert))
         except Exception:
             logger.warning("Libération du scan %s impossible", ouvert)
-
-
-def _notifier_passage_ok(numero_bl, fournisseur, quai, date_reception,
-                         commentaire: str = "") -> tuple[bool, str]:
-    """Journalise le passage EDI NOK -> OK et publie la carte dans Teams.
-    Best effort : un échec d'envoi n'annule jamais le changement d'état."""
-    return notifications.notifier_passage_ok(
-        numero_bl=numero_bl, fournisseur=fournisseur, quai=quai,
-        date_reception=date_reception, utilisateur=utilisateur,
-        commentaire=commentaire)
 
 
 # =====================================================================
@@ -762,16 +752,7 @@ def dialog_modifier_bl(bl: dict, ids_photos: list[str], cle_grille: str):
     # Confirmation en deux temps, dans la même boîte de dialogue.
     champs = st.session_state.get("fiche_a_confirmer")
     if champs is not None:
-        passe_a_ok = (avec_st and bl.get("statut_bl") == repository.STATUT_EDI_NOK
-                      and champs.get("statut_bl") == repository.STATUT_OK)
         st.warning(f"Enregistrer les modifications du BL « {champs['numero_bl']} » ?")
-        note = ""
-        if passe_a_ok:
-            note = st.text_area(
-                "Commentaire pour la notification Teams (facultatif)",
-                key="note_ok_fiche", max_chars=500,
-                placeholder="Ex. « DESADV réintégré par le fournisseur ce matin »",
-                help="Ce texte apparaît dans la carte publiée dans le canal Teams.")
         col_ok, col_ko = st.columns(2)
         if col_ok.button("✅ Confirmer", type="primary", width="stretch"):
             st.session_state.pop("fiche_a_confirmer", None)
@@ -782,19 +763,7 @@ def dialog_modifier_bl(bl: dict, ids_photos: list[str], cle_grille: str):
             except ValueError as e:            # numéro de BL déjà pris
                 st.error(str(e))
                 st.stop()
-            if passe_a_ok:
-                succes, detail = _notifier_passage_ok(
-                    champs["numero_bl"], champs.get("nom_fournisseur"),
-                    champs.get("quai_reception"), champs.get("date_reception"),
-                    commentaire=note.strip())
-                ui.set_flash(
-                    "success" if succes else "warning",
-                    f"BL {champs['numero_bl']} mis à jour — carte publiée dans Teams."
-                    if succes else
-                    f"BL {champs['numero_bl']} mis à jour, mais la notification "
-                    f"Teams a échoué ({detail}). Voir Gestion ▸ Notifications.")
-            else:
-                ui.set_flash("success", f"BL {champs['numero_bl']} mis à jour.")
+            ui.set_flash("success", f"BL {champs['numero_bl']} mis à jour.")
             _vider_grille(cle_grille)
             st.rerun()
         if col_ko.button("Annuler", width="stretch"):
@@ -939,15 +908,10 @@ def dialog_confirmer_ok(df: pd.DataFrame, ids: list[str], cle_grille: str):
     nb_nok = int((df[df["id_bl"].isin(ids)]["statut_bl"]
                   == repository.STATUT_EDI_NOK).sum())
     st.warning(f"Passer à OK les BL EDI NOK sélectionnés ({nb_nok} concerné(s) "
-               f"sur {len(ids)}) ? Une carte est publiée dans Teams pour chacun.")
-    note = st.text_area(
-        "Commentaire pour la notification Teams (facultatif)",
-        key="note_ok_masse", max_chars=500,
-        placeholder="Ex. « DESADV réintégré par le fournisseur ce matin »",
-        help="Ce texte apparaît dans la ou les cartes publiées dans le canal Teams.")
+               f"sur {len(ids)}) ?")
     col_oui, col_non = st.columns(2)
     if col_oui.button("✅ Confirmer", type="primary", width="stretch"):
-        bascules, echecs = 0, 0
+        bascules = 0
         for id_bl in ids:
             ligne = df[df["id_bl"] == id_bl].iloc[0]
             if ligne["statut_bl"] != repository.STATUT_EDI_NOK:
@@ -958,21 +922,12 @@ def dialog_confirmer_ok(df: pd.DataFrame, ids: list[str], cle_grille: str):
                 utilisateur,
                 expected_version=int(ligne["version"]),
             )
-            succes, _detail = _notifier_passage_ok(
-                ligne["numero_bl"], ligne["nom_fournisseur"],
-                ligne["quai_reception"], ligne["date_reception"],
-                commentaire=note.strip())
             bascules += 1
-            echecs += 0 if succes else 1
-        if bascules and echecs:
-            message = (f"{bascules} BL passé(s) à OK, mais {echecs} notification(s) "
-                       "Teams en échec (voir Gestion ▸ Notifications).")
-        elif bascules:
-            message = f"{bascules} BL passé(s) à OK — carte(s) publiée(s) dans Teams."
+        if bascules:
+            message = f"{bascules} BL passé(s) à OK."
         else:
             message = "Aucun BL EDI NOK dans la sélection."
-        ui.set_flash("warning" if echecs else ("success" if bascules else "info"),
-                     message)
+        ui.set_flash("success" if bascules else "info", message)
         _vider_grille(cle_grille)
         st.rerun()
     if col_non.button("Annuler", width="stretch"):
@@ -1591,47 +1546,6 @@ def vue_qualite_ia() -> None:
 
 
 # =====================================================================
-# VUE « NOTIFICATIONS » (lecture seule)
-# =====================================================================
-def vue_notifications() -> None:
-    try:
-        df = repository.lister_notifications()
-    except Exception as e:
-        st.error(f"Erreur de lecture de la base : {e}")
-        st.stop()
-    if st.button("🔄 Actualiser", key="notif_refresh"):
-        st.rerun()
-    if df is None or df.empty:
-        st.info("Aucune notification pour l'instant.")
-        return
-    total = len(df)
-    envoyees = int(df["envoyee"].fillna(False).astype(bool).sum())
-    k = st.columns(3)
-    k[0].metric("Notifications", total)
-    k[1].metric("Envoyées dans Teams", envoyees)
-    k[2].metric("En échec", total - envoyees,
-                delta_color="inverse",
-                help="Carte non publiée (Teams indisponible au moment de l'envoi). "
-                     "Le détail figure dans la colonne « Erreur ».")
-    st.dataframe(
-        df, hide_index=True, width="stretch",
-        column_config={
-            "cree_le": st.column_config.DatetimeColumn("Date"),
-            "type_notif": st.column_config.TextColumn("Type"),
-            "numero_bl": st.column_config.TextColumn("N° BL"),
-            "message": st.column_config.TextColumn("Message", width="large"),
-            "commentaire": st.column_config.TextColumn("Commentaire"),
-            "destinataires": st.column_config.TextColumn("Gestionnaire(s) mentionné(s)"),
-            "cree_par": st.column_config.TextColumn("Par"),
-            "envoyee": st.column_config.CheckboxColumn("Envoyée"),
-            "envoyee_le": st.column_config.DatetimeColumn("Envoyée le"),
-            "erreur_envoi": st.column_config.TextColumn("Erreur"),
-        })
-    st.caption("Journal en lecture seule. Les cartes sont publiées dans Teams "
-               "directement par les applications, au moment de l'événement.")
-
-
-# =====================================================================
 # VUE « RAPPORTS D'ACTIVITÉ » — catalogue, lecture et génération
 # =====================================================================
 @st.dialog("📄 Rapport d'activité", width="large")
@@ -1707,7 +1621,7 @@ def dialog_generer_rapport():
 
 def vue_rapports() -> None:
     st.caption("Rapports périodiques d'activité — volumes, qualité EDI, "
-               "rapprochement DESADV, notifications et précision de l'IA, "
+               "rapprochement DESADV et précision de l'IA, "
                "commentés automatiquement. Générés chaque nuit par le job "
                "« rapports_activite » ; consultables et téléchargeables ici.")
 
@@ -2088,10 +2002,6 @@ def vue_validation_scans(sens: str) -> None:
             repository.cloturer_scan(
                 ouvert, repository.STATUT_SCAN_VALIDE, id_bl=id_bl,
                 traite_par=utilisateur, extraction_json=infos)
-            if type_operation == repository.TYPE_RECEPTION:
-                _notifier_nouvelle_reception(numero.strip(), fournisseur, quai,
-                                             date_bl, plage, statut_bl,
-                                             len(pages))
             st.session_state.pop("scan_ouvert", None)
             st.session_state.pop("scan_pages_cache", None)
             ui.set_flash("toast", f"BL {numero.strip()} créé")
@@ -2271,20 +2181,6 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
             etiquettes=[f"Page {i + 1} / {len(pages)} — {fiches[i].libelle()}"
                         for i in range(len(pages))],
             avec_impression=False)
-
-
-def _notifier_nouvelle_reception(numero, fournisseur, quai, date_reception,
-                                 plage, statut_bl, nb_pages) -> None:
-    """Notification Teams après validation humaine — best effort, jamais
-    bloquante : le BL est créé dans tous les cas."""
-    succes, detail = notifications.notifier_nouvelle_reception(
-        numero_bl=numero, fournisseur=fournisseur, quai=quai,
-        date_reception=date_reception, plage_horaire=plage,
-        statut_libelle=ui.libelle_statut(statut_bl), nb_pages=nb_pages,
-        utilisateur=utilisateur)
-    if not succes:
-        st.warning(f"BL créé, mais la notification Teams n'a pas été publiée "
-                   f"({detail}). Elle reste tracée dans Gestion ▸ Notifications.")
 
 
 # =====================================================================
@@ -2498,12 +2394,6 @@ def render_vue_courante() -> None:
             },
         )
     elif vue == "Gestionnaires":
-        st.caption("Ces informations servent à @mentionner le gestionnaire dans "
-                   "les cartes Teams des nouvelles réceptions de son "
-                   "portefeuille. L'**e-mail** doit être l'adresse du compte "
-                   "Microsoft 365 (UPN) et la personne doit être **membre de "
-                   "l'équipe Teams** ; sans e-mail, le gestionnaire est cité "
-                   "dans la carte mais n'est pas notifié.")
         vue_referentiel(
             "gestionnaires",
             vue,
@@ -2512,7 +2402,7 @@ def render_vue_courante() -> None:
                     "Code gestionnaire", required=True
                 ),
                 "nom_affichage": st.column_config.TextColumn(
-                    "Nom affiché (Teams)", help="Ex. « Younes El Hachi »"
+                    "Nom affiché", help="Ex. « Younes El Hachi »"
                 ),
                 "email": st.column_config.TextColumn(
                     "E-mail Microsoft 365", help="Ex. prenom.nom@emotors.com"
@@ -2545,8 +2435,6 @@ def render_vue_courante() -> None:
         vue_roles()
     elif vue == "Qualité IA":
         vue_qualite_ia()
-    elif vue == "Notifications":
-        vue_notifications()
 
 
 try:

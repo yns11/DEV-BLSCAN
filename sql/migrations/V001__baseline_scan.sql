@@ -34,8 +34,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_base_tiers_source
 
 CREATE TABLE IF NOT EXISTS bl_scan.gestionnaires (
   code_gestionnaire   TEXT PRIMARY KEY,
-  email               TEXT,   -- UPN Microsoft 365 : sert à la @mention Teams
-  nom_affichage       TEXT,   -- nom affiché dans la mention
+  email               TEXT,   -- adresse Microsoft 365 du gestionnaire
+  nom_affichage       TEXT,   -- nom affiché dans l'application
   actif               BOOLEAN NOT NULL DEFAULT true,
   cree_le             TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -297,6 +297,10 @@ CREATE UNIQUE INDEX IF NOT EXISTS uq_ecran_defaut
   ON bl_scan.ecrans_utilisateur (lower(utilisateur), vue)
   WHERE est_defaut = true;
 
+-- Journal des anciennes notifications Teams. La fonctionnalité a été retirée :
+-- la table n'est plus ni lue ni alimentée. Elle est conservée pour ne pas
+-- imposer de migration aux bases existantes ; elle peut être supprimée
+-- (DROP TABLE bl_scan.notifications) sans effet sur l'application.
 CREATE TABLE IF NOT EXISTS bl_scan.notifications (
   id                  BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
   event_key           TEXT NOT NULL UNIQUE,

@@ -18,8 +18,7 @@ Pour chaque scan en attente :
    numéro) ;
 3. `decision.decider` tranche : création automatique, ou renvoi en validation
    humaine avec le motif ;
-4. si automatique : BL créé **en une transaction** (métadonnées + pages), puis
-   notification Teams des gestionnaires du portefeuille pour une réception.
+4. si automatique : BL créé **en une transaction** (métadonnées + pages).
 
 Séparé de l'ingestion à dessein : on peut relancer l'analyse d'un scan sans
 retoucher à la boîte mail, et une panne de l'endpoint de modèle n'empêche pas
@@ -63,7 +62,6 @@ PARAMETRES = [
     ("lakebase_endpoint", ""),
     ("pg_user", ""),
     ("llm_endpoint", "databricks-claude-opus-4-8"),
-    ("teams_webhook_reception", ""),
     ("auto_sans_desadv", "false"),
     ("max_scans", "40"),
     ("dpi", "150"),
@@ -109,7 +107,6 @@ def preparer_environnement(args, workspace: WorkspaceClient) -> None:
         "BL_ENVIRONMENT": "prod",
         "BL_RBAC_MODE": "strict",
         "BL_LLM_ENDPOINT": args.llm_endpoint.strip(),
-        "BL_TEAMS_WEBHOOK_RECEPTION": args.teams_webhook_reception.strip(),
         "BL_SCAN_AUTO_SANS_DESADV": args.auto_sans_desadv.strip().lower(),
         "BL_SCAN_MULTI_BL": args.multi_bl.strip().lower(),
         "BL_SCAN_MULTI_BL_AUTO": args.multi_bl_auto.strip().lower(),
@@ -135,7 +132,7 @@ def decouper_lot(scan: dict, pages: list, modules, options):
       `meta` indique alors les pages à ne pas lire comme des pages de BL
       (annexes, versos blancs) et les avertissements éventuels.
     """
-    _decision, extraction, _notifications, repository, scan_pdf, segmentation = modules
+    _decision, extraction, repository, scan_pdf, segmentation = modules
     scan_id = int(scan["id"])
     fiches = segmentation.ficher_lot(
         pages, lire_page=extraction.ficher_page, est_blanche=scan_pdf.est_blanche)
@@ -184,7 +181,7 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
 
     Chaque scan est traité indépendamment : une exception ici ne concerne que
     ce scan, qui repart en ERREUR et pourra être rejoué."""
-    decision, extraction, notifications, repository, scan_pdf, segmentation = modules
+    decision, extraction, repository, scan_pdf, segmentation = modules
     options = options or options_decoupage()
     scan_id = int(scan["id"])
     sens = scan["sens"]
@@ -273,18 +270,6 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
         traite_par=ACTEUR)
     logger.info("Scan %d : BL %s créé automatiquement (confiance %s)",
                 scan_id, champs["numero"], verdict.confiance)
-
-    # --- 5. Notification Teams (best effort, jamais bloquante) ------------
-    if type_operation == repository.TYPE_RECEPTION:
-        succes, detail = notifications.notifier_nouvelle_reception(
-            numero_bl=champs["numero"], fournisseur=champs["fournisseur"],
-            quai=champs["quai"], date_reception=champs["date_reception"],
-            plage_horaire=champs["plage_horaire"],
-            statut_libelle=repository.libelle_statut(champs["statut_bl"]),
-            nb_pages=len(pages), utilisateur=ACTEUR)
-        if not succes:
-            logger.warning("Notification du BL %s non publiée : %s",
-                           champs["numero"], detail)
     return repository.STATUT_SCAN_AUTO
 
 
@@ -336,14 +321,13 @@ def main() -> None:
 
     # `ui` n'est volontairement PAS importé : il dépend de Streamlit, absent
     # de l'environnement d'une tâche Lakeflow.
-    from bl_core import (decision, extraction, notifications, repository,
-                         scan_pdf, segmentation)
+    from bl_core import (decision, extraction, repository, scan_pdf,
+                         segmentation)
 
-    verifier_bl_core("decision", "extraction", "notifications",
-                     "repository", "scan_pdf", "segmentation")
+    verifier_bl_core("decision", "extraction", "repository", "scan_pdf",
+                     "segmentation")
     repository.verifier_schema_multi_bl()
-    modules = (decision, extraction, notifications, repository, scan_pdf,
-               segmentation)
+    modules = (decision, extraction, repository, scan_pdf, segmentation)
     metriques = traiter_la_file(repository, modules, args.dpi_n, args.max_scans_n)
     if not metriques["scans"]:
         logger.info("Aucun scan en attente.")

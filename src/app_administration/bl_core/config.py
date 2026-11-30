@@ -23,12 +23,7 @@ _SCHEMA_RE = re.compile(r"^[a-z_][a-z0-9_]*$")
 _ENVIRONMENTS = {"local", "dev", "rec", "pre-prod", "prod"}
 _ENVIRONNEMENTS_SENSIBLES = {"pre-prod", "prod"}
 _RBAC_MODES = {"strict", "disabled"}
-# Comment les gestionnaires sont mentionnés dans les cartes Teams :
-#   flow  : l'app pose le marqueur {{MENTIONS}} et envoie les e-mails ; le flux
-#           Power Automate génère les jetons (action « Obtenir un jeton
-#           @mention pour un utilisateur ») — seule méthode fiable ;
-#   texte : noms en clair, aucune mention (repli si le flux est figé).
-_MENTION_MODES = {"flow", "texte"}
+
 
 
 def _int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -87,10 +82,6 @@ class Settings:
     database_connect_timeout_s: int
     llm_endpoint: str
     llm_prompt_version: str
-    teams_webhook_reception: str
-    teams_webhook_edi: str
-    teams_timeout_s: int
-    teams_mention_mode: str
 
     @property
     def is_production(self) -> bool:
@@ -164,20 +155,6 @@ def get_settings() -> Settings:
     # Durée du verrou de prise en charge d'un scan à valider.
     scan_verrou = _int("BL_SCAN_VERROU_MINUTES", 60, 5, 480)
 
-    # Notifications Teams : une URL de flux « Workflows » par type d'alerte
-    # (la même URL peut servir aux deux). Vide = notification désactivée.
-    webhook_reception = os.environ.get("BL_TEAMS_WEBHOOK_RECEPTION", "").strip()
-    webhook_edi = os.environ.get("BL_TEAMS_WEBHOOK_EDI", "").strip()
-    for nom, url in (("BL_TEAMS_WEBHOOK_RECEPTION", webhook_reception),
-                     ("BL_TEAMS_WEBHOOK_EDI", webhook_edi)):
-        if url and not url.startswith("https://"):
-            raise RuntimeError(f"{nom} doit être une URL https.")
-
-    mention_mode = os.environ.get("BL_TEAMS_MENTION_MODE", "flow").strip().lower()
-    if mention_mode not in _MENTION_MODES:
-        raise RuntimeError(
-            f"BL_TEAMS_MENTION_MODE doit être dans {sorted(_MENTION_MODES)}.")
-
     return Settings(
         environment=environment,
         pg_schema=schema,
@@ -206,10 +183,6 @@ def get_settings() -> Settings:
         database_connect_timeout_s=_int("BL_DB_CONNECT_TIMEOUT_S", 8, 2, 30),
         llm_endpoint=os.environ.get("BL_LLM_ENDPOINT", "").strip(),
         llm_prompt_version=os.environ.get("BL_LLM_PROMPT_VERSION", "2026-07-01").strip(),
-        teams_webhook_reception=webhook_reception,
-        teams_webhook_edi=webhook_edi,
-        teams_timeout_s=_int("BL_TEAMS_TIMEOUT_S", 8, 2, 30),
-        teams_mention_mode=mention_mode,
     )
 
 

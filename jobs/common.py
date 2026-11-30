@@ -185,7 +185,6 @@ SYMBOLES_REQUIS = {
                    "rapprocher_tiers", "statut_est_nok", "endpoint_configure",
                    "ficher_page"),
     "graph_mail": ("BoiteMail", "ErreurGraph"),
-    "notifications": ("notifier_nouvelle_reception",),
     "rapports": ("generer_rapport",),
     "repository": ("enregistrer_scan", "prendre_scans_a_analyser",
                    "cloturer_scan", "creer_bl_depuis_scan", "libelle_statut",
@@ -231,7 +230,7 @@ def verifier_bl_core(*modules: str) -> None:
             "La copie de bl_core de ce dossier est incomplète ou obsolète — "
             "des symboles attendus sont absents :\n  - "
             + "\n  - ".join(manquants)
-            + "\nRedéployez le dossier bl_core/ ENTIER (les 19 fichiers de "
+            + "\nRedéployez le dossier bl_core/ ENTIER (les 17 fichiers de "
               "shared/bl_core/), et non quelques fichiers isolés : mélanger "
               "deux versions produit des erreurs très éloignées de leur cause."
         )

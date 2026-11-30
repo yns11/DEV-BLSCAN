@@ -32,19 +32,17 @@ Graph, les services principaux — est inclus dans n'importe quel tenant.
 | Offre | Ordre de prix | Ce que ça donne | Verdict |
 |---|---|---|---|
 | **Exchange Online Plan 1** | ~4 €/utilisateur/mois | boîte 50 Go, Entra ID, Graph | ✅ **le minimum suffisant** |
-| **Microsoft 365 Business Basic** | ~6 €/utilisateur/mois | + Teams, SharePoint, Office web | ✅ à prendre si vous voulez aussi tester Teams et *Scan to SharePoint* |
+| **Microsoft 365 Business Basic** | ~6 €/utilisateur/mois | + Teams, SharePoint, Office web | ✅ à prendre si vous voulez aussi tester *Scan to SharePoint* |
 | Microsoft 365 Business Standard | ~12 €/utilisateur/mois | + Office pour poste de travail | ❌ inutile ici |
 | Microsoft 365 Developer Program | gratuit | tenant complet préprovisionné | ⚠️ l'accès est devenu conditionnel (abonnement Visual Studio actif) — **à vérifier**, ne pas bâtir dessus |
 
 **Ma recommandation : Microsoft 365 Business Basic, une seule licence.**
 
 Le surcoût par rapport à Exchange Plan 1 est de l'ordre de 2 €/mois, et il
-achète deux choses qui comptent pour votre feuille de route :
-
-- **Teams** dans le tenant de test — vous pourrez valider le flux Power
-  Automate de notification sans toucher au tenant eMotors ;
-- **SharePoint** — indispensable si vous décidez plus tard de tester
-  *Scan to SharePoint*, qui supprimerait l'e-mail de la chaîne.
+apporte **SharePoint** — indispensable si vous décidez plus tard de tester
+*Scan to SharePoint*, qui supprimerait l'e-mail de la chaîne. (La solution
+n'envoyant plus de notification Teams, Exchange Online Plan 1 suffit si ce
+test ne vous intéresse pas.)
 
 Une seule licence suffit : elle est pour **vous** (le compte admin). Les boîtes
 partagées, elles, ne consomment pas de licence.

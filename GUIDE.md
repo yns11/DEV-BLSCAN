@@ -45,7 +45,7 @@ n'existe plus — c'est le pipeline qui crée les BL.
 │ serving (Claude)     │◀─────┤   App ADMINISTRATION DES BL │
 └──────────────────────┘      │  • Scans à valider          │
                               │  • Scans reçus (pilotage)   │
-        carte Teams ◀─────────┤  • BL, DESADV, rapports…    │
+                              │  • BL, DESADV, rapports…    │
                               └──────────┬──────────────────┘
                                          ▲ jobs quotidiens
                               ┌──────────┴──────────────────┐
@@ -217,7 +217,7 @@ saisi à la main, qui doit posséder un rôle Postgres et des droits.
 
    -- Pipeline de scan : les deux jobs écrivent dans la file et créent des BL.
    GRANT SELECT, INSERT, UPDATE ON bl_scan.scans_recus, bl_scan.suivi_bl,
-     bl_scan.pieces_jointes_bl, bl_scan.audit_bl, bl_scan.notifications,
+     bl_scan.pieces_jointes_bl, bl_scan.audit_bl,
      bl_scan.qualite_extraction TO "<RUN_AS>";
 
    -- Référentiels lus par la décision (DESADV, tiers, PLA, portefeuilles).
@@ -330,7 +330,6 @@ laisse une très large marge : un scan est traité en **15 minutes au pire**
 |---|---|
 | `pg_host`, `pg_database`, `pg_schema`, `lakebase_endpoint`, `pg_user` | *(comme ci-dessus)* |
 | `llm_endpoint` | `databricks-claude-opus-4-8` — **vide = tout part en validation** |
-| `teams_webhook_reception` | URL du flux Teams (facultatif) |
 | `auto_sans_desadv` | `false` — voir §4 |
 | `max_scans` | `40` scans par exécution |
 | `dpi` | `150` (72–400) |
@@ -351,17 +350,10 @@ laisse une très large marge : un scan est traité en **15 minutes au pire**
 Les autres jobs sont inchangés par rapport à la solution d'origine :
 détails dans [`jobs/README.md`](jobs/README.md).
 
-### Dépendances des tâches serverless
+### Dépendances
 
-```
-psycopg[binary]==3.2.3
-psycopg-pool==3.2.3
-databricks-sdk>=0.81.0
-pymupdf==1.24.14        # ingestion_scans, traitement_scans
-pillow                  # traitement_scans
-pandas==2.2.3           # rapports_activite
-fpdf2==2.8.7            # rapports_activite
-```
+Rien à déclarer dans les tâches : la première cellule de chaque notebook
+installe ce qu'il lui faut (`%pip`), aux mêmes versions que l'application.
 
 Aucune dépendance Microsoft n'est nécessaire : `bl_core/graph_mail.py`
 n'utilise que `urllib` de la bibliothèque standard (pas de `msal`, pas de
@@ -382,8 +374,6 @@ n'utilise que `urllib` de la bibliothèque standard (pas de `msal`, pas de
 | `BL_SCAN_ALIAS_ACHAT` / `_VENTE` | `reception` / `expedition` — **doivent différer** |
 | `BL_SCAN_VERROU_MINUTES` | `60` |
 | `BL_SCAN_RETENTION_PDF_JOURS` | `180` |
-| `BL_TEAMS_WEBHOOK_RECEPTION` | URL du flux Teams |
-| `BL_TEAMS_WEBHOOK_EDI` | URL du flux Teams (la même convient) |
 
 Les valeurs `BL_SCAN_*` de l'app doivent rester **cohérentes** avec les
 paramètres des jobs (`alias_achat`/`alias_vente`, `max_pages`,
@@ -395,139 +385,17 @@ jobs pour la décision. Puis **Deploy**.
 1. Page de l'app ▸ **Permissions** ▸ ajouter les utilisateurs/groupes
    (**Can use**). C'est le 1ᵉʳ niveau : qui peut *ouvrir* l'app.
 2. Ouvrir l'app (vous êtes admin via `BL_BOOTSTRAP_ADMINS`) ▸ **Gestion ▸
-   Rôles** : attribuer les rôles (§6). **S'attribuer ADMIN_METIER en premier**,
+   Rôles** : attribuer les rôles (§5). **S'attribuer ADMIN_METIER en premier**,
    puis vider `BL_BOOTSTRAP_ADMINS` et redéployer.
-3. **Gestion ▸ Gestionnaires** : nom affiché + **e-mail Microsoft 365** (UPN),
-   indispensable aux mentions Teams.
+3. **Gestion ▸ Gestionnaires** : code, nom affiché et e-mail.
 4. **Gestion ▸ Portefeuilles** : associer chaque gestionnaire à ses
-   fournisseurs — c'est ce lien qui détermine **qui est mentionné**.
+   fournisseurs.
 5. **Gestion ▸ PLA** : quai par fournisseur — le pipeline s'en sert pour
    renseigner le quai **automatiquement** (§4).
 6. Lancer une première fois `sync_referentiels_erp` : sans référentiel tiers ni
    DESADV, **aucun** scan ne pourra être créé automatiquement.
 
-## Étape 11 — Le flux Teams (notifications)
-
-Identique à la solution d'origine. En résumé :
-
-1. Teams ▸ canal cible ▸ **+** ▸ **Workflows** ▸ modèle « Envoyez des alertes
-   webhook à un canal » ▸ copier l'**URL de webhook**.
-2. La coller dans `BL_TEAMS_WEBHOOK_RECEPTION` (app) **et** dans le paramètre
-   `teams_webhook_reception` du job `traitement_scans` — le job notifie les
-   créations automatiques, l'app notifie les créations après validation.
-3. **Ajouter au canal tous les gestionnaires** susceptibles d'être mentionnés :
-   une mention ne notifie que si la personne est membre.
-
-### Rendre les mentions cliquables
-
-**Point clé** : écrire soi-même `msteams.entities` dans une carte envoyée par
-Power Automate **ne fonctionne pas** — le Flow bot rejette la carte avec « One
-or more mention entity could not be found in card text ». La seule méthode
-fiable est l'action Teams **« Obtenir un jeton @mention pour un utilisateur »**.
-
-Cette action **échoue si la personne n'est pas membre de l'équipe**, et son
-échec fait échouer tout le flux — donc aussi la notification. Le flux ci-dessous
-évite ce piège : il **liste les membres réels de l'équipe** et ne demande un
-jeton que pour ceux qui figurent dans les e-mails envoyés par l'application. Un
-gestionnaire absent du canal est simplement ignoré ; la carte part quand même.
-
-L'application et le job envoient, à la racine de la charge utile, un tableau
-`mentions` contenant les e-mails **en minuscules**, et placent le marqueur
-`{{MENTIONS}}` dans la carte :
-
-```json
-{
-  "type": "message",
-  "mentions": ["marie.durand@emotors.com", "paul.martin@emotors.com"],
-  "attachments": [{ "contentType": "application/vnd.microsoft.card.adaptive",
-                    "content": { "...": "… Gestionnaire(s) : {{MENTIONS}} …" } }]
-}
-```
-
-`mentions` est **toujours** présent — vide pour la MessageCard « EDI NOK → OK »
-ou pour une réception sans gestionnaire.
-
-#### Convention préalable : renommer les actions
-
-Les expressions référencent les actions par leur nom, apostrophes doublées et
-espaces remplacés par `_` : `body('Répertorier_les_membres_de_l''équipe')` est
-illisible et source d'erreurs. **Renommez chaque action ajoutée** (⋯ ▸
-*Renommer*) avec les noms ASCII utilisés ci-dessous.
-
-#### Les 6 actions à ajouter
-
-Power Automate ▸ Mes flux ▸ *Envoyer des alertes webhook à …* ▸ **Modifier**.
-Les actions 1 à 5 se placent **après le déclencheur et avant** « Publier une
-carte dans un chat ou un canal ».
-
-**1. Initialiser une variable** — nom `JetonsMentions`, type **Chaîne**, valeur
-vide.
-
-**2. Teams ▸ « Répertorier les membres de l'équipe »** — renommer `Membres`,
-équipe = celle qui contient le canal.
-
-> Sortie utile : `body('Membres')?['value']`, tableau d'objets contenant
-> `displayName`, `userPrincipalName`, `email`, `userId`. Faites un premier
-> **Test** et regardez la sortie brute pour confirmer les noms de champs de
-> votre tenant — les expressions ci-dessous utilisent un `coalesce` qui accepte
-> `userPrincipalName` **ou** `email`.
-
-**3. « Filtrer un tableau »** — renommer `Gestionnaires`, *De* =
-`body('Membres')?['value']`. Condition en **mode avancé** :
-
-```
-@contains(
-  coalesce(triggerBody()?['mentions'], createArray()),
-  toLower(coalesce(item()?['userPrincipalName'], item()?['email'], ''))
-)
-```
-
-> `toLower` est indispensable : `contains` est sensible à la casse et Teams
-> renvoie souvent l'UPN avec des majuscules. C'est pour cela que l'application
-> envoie les e-mails déjà en minuscules. Le `coalesce` sur
-> `triggerBody()?['mentions']` évite l'erreur *« expression … is of type
-> 'Null' »* sur les charges sans mentions.
-
-**4. « Appliquer à chacun »** — renommer `PourChaqueGestionnaire`, sortie =
-`body('Gestionnaires')`.
-
-> La sortie d'un *Filtrer un tableau* **est** le tableau : pas de `?['value']`
-> ici. Un tableau vide fait simplement zéro itération.
-
-**5a. Dans la boucle — Teams ▸ « Obtenir un jeton @mention pour un
-utilisateur »** — renommer `Jeton`, utilisateur =
-`coalesce(item()?['userPrincipalName'], item()?['email'])`.
-
-**5b. Toujours dans la boucle — « Ajouter à la variable chaîne »** —
-`JetonsMentions`, valeur `concat(outputs('Jeton')?['body/atMention'], ' ')`.
-
-**6. Dans « Publier une carte »**, remplacer le *Corps du message* par :
-
-```
-json(replace(string(item()?['content']), '{{MENTIONS}}', trim(variables('JetonsMentions'))))
-```
-
-> Dans la branche « si les pièces jointes sont nulles » (MessageCard EDI) :
-> `json(replace(string(variables('Body')), '{{MENTIONS}}', trim(variables('JetonsMentions'))))`
-> — cette carte ne contient pas le marqueur, le `replace` est donc sans effet.
-
-#### Ordre final du flux
-
-```
-Déclencheur : requête webhook Teams
-├─ Initialiser JetonsMentions (chaîne, vide)
-├─ Membres            → Répertorier les membres de l'équipe
-├─ Gestionnaires      → Filtrer un tableau (membres ∩ mentions)
-├─ PourChaqueGestionnaire (sur body('Gestionnaires'))
-│   ├─ Jeton          → Obtenir un jeton @mention
-│   └─ Ajouter à JetonsMentions : concat(jeton, ' ')
-└─ Publier une carte  → {{MENTIONS}} remplacé par JetonsMentions
-```
-
-Si vous ne pouvez pas modifier le flux : passer `BL_TEAMS_MENTION_MODE` à
-`texte` — les gestionnaires sont cités en clair, sans notification personnelle.
-
-## Étape 12 — Premier essai de bout en bout
+## Étape 11 — Premier essai de bout en bout
 
 Dans cet ordre — chaque étape se vérifie avant de passer à la suivante :
 
@@ -548,8 +416,6 @@ Dans cet ordre — chaque étape se vérifie avant de passer à la suivante :
    valider (achat)**.
 6. **La validation.** Prendre le scan en charge, vérifier que les champs sont
    pré-remplis, valider. Le BL est créé avec l'origine `SCAN_VALIDE`.
-7. **La notification.** Vérifier la carte dans le canal Teams et le caractère
-   cliquable de la mention.
 
 Ensuite seulement : activer les planifications, et faire scanner un vrai BL
 depuis le copieur.
@@ -575,32 +441,15 @@ signalent.
 **Mise en place, une seule fois.** Elle garantit qu'aucun fichier du dépôt
 n'est modifié sur place, donc qu'aucun « git pull » n'entre en conflit.
 
-1. **L'URL du flux Teams EDI sort d'`app.yaml`.** Elle contient une signature
-   qui suffit à publier dans le canal, et le dépôt est public. La placer dans
-   le secret scope :
-
-   ```bash
-   databricks secrets put-secret bldemat_scan teams_webhook_edi \
-       --string-value 'URL_COMPLÈTE_DU_FLUX'
-   ```
-
-   puis la rattacher à l'app : page de l'app ▸ **Edit ▸ Resources ▸ + Add
-   resource ▸ Secret** — scope `bldemat_scan`, clé `teams_webhook_edi`,
-   permission **Can read**, **clé de ressource `teams-webhook-edi`**.
-   `app.yaml` y fait référence par `valueFrom: teams-webhook-edi`. Sans cette
-   ressource, le déploiement est refusé avec un message qui la nomme, et la
-   version en service continue de tourner.
-2. **Annuler la modification locale d'`app.yaml`** dans le dossier Git
+1. **Annuler toute modification locale d'`app.yaml`** dans le dossier Git
    (fenêtre Git du dossier ▸ `app.yaml` ▸ *Discard changes*). Le fichier du
-   dépôt porte déjà la configuration de l'environnement.
-3. **Faire pointer les jobs sur le dépôt** (étapes 7 et 8) : dans chaque
+   dépôt porte déjà la configuration de l'environnement, et ne contient aucun
+   secret.
+2. **Faire pointer les jobs sur le dépôt** (étapes 7 et 8) : dans chaque
    tâche, type **Notebook**, chemin = `$SRC/jobs/<nom>` (sans `.py`).
-4. **Ne rien laisser de modifié dans le dossier Git** : pas de notebook
+3. **Ne rien laisser de modifié dans le dossier Git** : pas de notebook
    converti à la main, pas de copie `jobs/bl_core/`. La fenêtre Git du dossier
    doit afficher « 0 changed files » ; sinon, *Discard changes*.
-
-Pour ne rien notifier dans Teams, laisser `BL_TEAMS_WEBHOOK_RECEPTION` vide
-(c'est le cas) et le paramètre `teams_webhook_reception` du job vide.
 
 ---
 
@@ -645,7 +494,7 @@ prendre_scans_a_analyser()   ← FOR UPDATE SKIP LOCKED, statut RECU → EN_ANAL
    ├─ 1. rasterisation du PDF, 150 dpi
    ├─ 2. extraction IA sur TOUTES les pages du bordereau ensemble
    ├─ 3. decision.decider(…)
-   │       ├─ automatique → BL créé en UNE transaction + notification Teams
+   │       ├─ automatique → BL créé en UNE transaction
    │       └─ à valider   → statut A_VALIDER + motif + extraction conservée
    └─ 4. cloturer_scan(…)
 ```
@@ -841,7 +690,7 @@ Quatre actions :
 
 | Action | Effet |
 |---|---|
-| **✅ Créer le BL** | BL créé avec l'origine `SCAN_VALIDE` + notification |
+| **✅ Créer le BL** | BL créé avec l'origine `SCAN_VALIDE` |
 | **🔄 Relancer l'analyse IA** | rappelle le modèle (utile après une mise à jour du référentiel) |
 | **🗑️ Écarter** | statut `REJETE`, **motif obligatoire** |
 | **↩️ Rendre à la file** | libère le scan sans décision |
@@ -910,8 +759,12 @@ qu'un scan.
 Inchangées par rapport à la solution d'origine : tableau de bord, rapports
 d'activité PDF (journalier, hebdo, mensuel, trimestriel, annuel), vues BL achat
 et vente, DESADV, rapprochement BL/DESADV, référentiels, audit, qualité de
-l'extraction, gestion des rôles, gestionnaires, portefeuilles, PLA,
-notifications.
+l'extraction, gestion des rôles, gestionnaires, portefeuilles, PLA.
+
+La solution **n'envoie aucune notification Teams** : la fonctionnalité a été
+retirée (plus de carte publiée, plus de vue « Notifications », plus de flux
+Power Automate à maintenir). Le suivi se fait dans l'application : **Scans à
+valider**, **Scans reçus** et les rapports d'activité.
 
 **Une différence importante** : les vues BL ne contiennent **que des BL déjà
 traités** — créés automatiquement ou validés. Il n'y a plus de saisie manuelle
@@ -919,50 +772,12 @@ de BL, donc plus de brouillon en cours de saisie.
 
 ---
 
-# 5. Notifications Teams
-
-## 5.1 Nouvelle réception
-
-```
-BL de réception créé (par le job OU après validation)
-        │
-        ├─▶ 1. BL + pages enregistrés dans Lakebase       (transaction)
-        ├─▶ 2. Ligne écrite dans « notifications »        (trace, fait foi)
-        ├─▶ 3. Gestionnaires du portefeuille du fournisseur → e-mails
-        └─▶ 4. POST de la carte adaptative au flux Teams  (best effort)
-                 └─ succès → envoyee = true
-                 └─ échec  → erreur_envoi renseignée, BL conservé
-```
-
-La carte affiche : numéro de BL, fournisseur, quai, date + plage horaire, état,
-nombre de pages, auteur (`pipeline:scan` ou l'e-mail du valideur), et
-**@mentionne** les gestionnaires concernés.
-
-**Règle importante** : une indisponibilité de Teams **n'annule jamais** la
-création du BL. La trace reste consultable dans **Gestion ▸ Notifications**
-(colonne « Erreur »).
-
-Seules les **réceptions** déclenchent cette carte, pas les expéditions.
-
-## 5.2 Passage EDI NOK → OK
-
-Depuis la fiche BL (bouton ✏️ Modifier) ou par action de masse (✅ Passer à OK).
-Un champ « Commentaire pour la notification Teams (facultatif) » apparaît dans
-la fenêtre de confirmation ; son contenu est ajouté à la carte.
-
-## 5.3 Sans notification configurée
-
-Si l'URL de webhook est vide, tout fonctionne normalement : les événements sont
-journalisés en base, simplement pas publiés dans Teams.
-
----
-
-# 6. Rôles et droits (RBAC)
+# 5. Rôles et droits (RBAC)
 
 | Rôle | Droits |
 |---|---|
-| **APPROS** | **Scans à valider (achat)** en modification ; BL réception (modification) ; DESADV achat, Rapprochement achat, Scans reçus, Notifications, Rapports d'activité (lecture) |
-| **ADV** | **Scans à valider (vente)** en modification ; BL expédition (modification) ; DESADV vente, Rapprochement vente, Scans reçus, Notifications, Rapports (lecture) |
+| **APPROS** | **Scans à valider (achat)** en modification ; BL réception (modification) ; DESADV achat, Rapprochement achat, Scans reçus, Rapports d'activité (lecture) |
+| **ADV** | **Scans à valider (vente)** en modification ; BL expédition (modification) ; DESADV vente, Rapprochement vente, Scans reçus, Rapports (lecture) |
 | **FINANCE** | BL, rapprochements, Scans reçus et rapports (lecture) |
 | **ADMIN_METIER** | Toutes les vues, y compris le module Gestion et le dépôt manuel |
 
@@ -980,7 +795,7 @@ journalisés en base, simplement pas publiés dans Teams.
 
 ---
 
-# 7. Exploitation courante
+# 6. Exploitation courante
 
 | Situation | Où regarder / que faire |
 |---|---|
@@ -1000,10 +815,6 @@ journalisés en base, simplement pas publiés dans Teams.
 | Un scan est bloqué « pris en charge » | La maintenance libère les verrous après `scan_verrou_heures` (4 h). Pour forcer : `UPDATE bl_scan.scans_recus SET verrouille_par=NULL, verrouille_le=NULL WHERE id=…`. |
 | « … pages pour un seul BL (limite 25) » | Le copieur a scanné plusieurs bordereaux d'un coup. Rescanner séparément, ou relever `max_pages` **et** `BL_SCAN_MAX_PAGES`. |
 | Des chiffres semblent faux sur le scan | ⚠️ **Compression JBIG2.** Voir GUIDE_MICROSOFT365 §5 : ce mode remplace des motifs visuellement proches, ce qui peut **substituer silencieusement des chiffres**. Configurer le copieur en JPEG/haute qualité. |
-| Une notification n'est pas arrivée | Gestion ▸ **Notifications** : colonnes « Envoyée » et « Erreur ». |
-| Une mention n'est pas cliquable | Le flux doit produire les jetons (§Étape 11), l'e-mail doit être l'UPN Microsoft 365, la personne doit être membre du canal. |
-| Le flux échoue : *… is of type 'Null'* | Une expression boucle directement sur `triggerBody()?['mentions']`. L'envelopper dans `coalesce(…, createArray())`. |
-| Le flux échoue sur *Obtenir un jeton @mention* | La personne n'est pas membre de l'équipe. Le filtre `Gestionnaires` doit s'intercaler avant la boucle. |
 | L'IA ne pré-remplit plus | `BL_LLM_ENDPOINT` / `llm_endpoint` vide, ou ressource *Serving endpoint* absente / sans « Can query ». Sans modèle, le pipeline continue : tout part en validation, sans pré-remplissage. |
 | « Ressource Lakebase absente » | La ressource Database n'est pas attachée à l'app (clé `postgres`). |
 | Job : `OAuth: User is not authorized` | Le `user` de la connexion n'est pas l'identité qui frappe le jeton. Laisser `pg_user` **vide**, autoriser le *Run as* en **Can connect** sur l'instance Lakebase, et lui accorder les GRANT de l'étape 6.2. |
@@ -1024,7 +835,7 @@ stabiliser la croissance ; les images du BL, plus légères, sont conservées.
 
 ---
 
-# 8. Jeu de données de simulation
+# 7. Jeu de données de simulation
 
 `jobs/simulation_donnees.py` génère un volume réaliste (5 000 BL par défaut) et
 toutes les lignes liées, pour une démonstration ou une recette.
@@ -1044,7 +855,7 @@ Paramètres détaillés : [`jobs/README.md`](jobs/README.md).
 
 ---
 
-# 9. Structure du dépôt
+# 8. Structure du dépôt
 
 ```
 shared/bl_core/          code partagé (source de vérité)
@@ -1057,8 +868,6 @@ shared/bl_core/          code partagé (source de vérité)
   scan_pdf.py            PDF -> images, extraction de pages, page blanche
   extraction.py          extraction IA d'un BL (toutes ses pages ensemble)
   llm.py                 appel mutualisé à l'endpoint de model serving
-  teams.py               cartes Teams (adaptative + MessageCard)
-  notifications.py       trace en base puis envoi (best effort)
   rbac.py                matrice des droits
   rapports.py            rapports d'activité : agrégats, analyse IA, rendu PDF
   cache.py               mémoïsation (Streamlit dans l'app, lru_cache en job)

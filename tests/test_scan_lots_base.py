@@ -137,10 +137,7 @@ def test_un_lot_devient_trois_bordereaux_en_base(env):
              "numero_bl": next(numeros_lus)}),
         endpoint_configure=lambda: "simule", Referentiel=extraction.Referentiel,
         CHAMPS_ATTENDUS=extraction.CHAMPS_ATTENDUS)
-    notifications = types.SimpleNamespace(
-        notifier_nouvelle_reception=lambda **k: (True, ""))
-    modules = (decision, faux_modele, notifications, repository, scan_pdf,
-               segmentation)
+    modules = (decision, faux_modele, repository, scan_pdf, segmentation)
 
     repository.verifier_schema_multi_bl()
     parent = repository.enregistrer_scan(

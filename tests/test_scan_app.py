@@ -15,7 +15,6 @@ MAINTENANT = datetime.datetime(2026, 7, 28, 10, 0)
 os.environ.update({
     "BL_ENVIRONMENT": "local", "BL_RBAC_MODE": "disabled",
     "BL_PG_SCHEMA": "bl_scan", "BL_LOCAL_USER": "appro@emotors.com",
-    "BL_TEAMS_WEBHOOK_RECEPTION": "", "BL_TEAMS_WEBHOOK_EDI": "",
     "BL_LLM_ENDPOINT": "",
 })
 
@@ -55,7 +54,6 @@ def _stub(repository):
     r = repository
     r.maintenant_local = lambda: MAINTENANT
     r.lister_gestionnaires = lambda: ["appro 1"]
-    r.gestionnaires_pour_fournisseur = lambda frs: []
     r.lister_tiers = lambda t: ["S-001 : FRN1"]
     r.lister_tous_tiers = lambda: ["S-001 : FRN1"]
     r.lister_adresses = lambda: ["1 rue des Docks"]

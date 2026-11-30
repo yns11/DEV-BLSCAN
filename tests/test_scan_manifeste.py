@@ -27,7 +27,7 @@ def common():
     """Importe jobs/common.py en bouchonnant les dépendances Databricks,
     absentes de l'environnement de test."""
     # Seul le SDK Databricks est bouchonné : psycopg est réellement installé
-    # et le remplacer casserait l'import de repository/notifications/rapports.
+    # et le remplacer casserait l'import de repository/rapports.
     for nom, attrs in (("databricks", {}),
                        ("databricks.sdk", {"WorkspaceClient": object})):
         if nom not in sys.modules:
@@ -198,9 +198,23 @@ def test_le_depot_passe_avant_une_ancienne_copie_de_bl_core(tmp_path):
     assert resultat.stdout.strip() == "depot"
 
 
-def test_app_yaml_ne_contient_aucune_url_de_webhook():
-    """Le dépôt est public : l'URL signée d'un flux Teams suffit à publier
-    dans le canal. Elle passe par une ressource de l'app, jamais en clair."""
-    texte = (ROOT / "src/app_administration/app.yaml").read_text()
-    assert "powerplatform" not in texte and "sig=" not in texte
-    assert "valueFrom: teams-webhook-edi" in texte
+def test_plus_aucune_notification_teams():
+    """Les notifications Teams ont été retirées de la solution. Aucun réglage
+    ne doit y renvoyer : une variable `BL_TEAMS_*` restée dans `app.yaml`, ou
+    un `valueFrom` vers une ressource que l'app n'a plus, bloque le démarrage
+    ou le déploiement. Le dépôt étant public, on vérifie aussi qu'aucune URL
+    signée de flux n'y traîne."""
+    yaml_app = (ROOT / "src/app_administration/app.yaml").read_text()
+    assert "TEAMS" not in yaml_app.upper()
+    hors_commentaires = "\n".join(
+        ligne for ligne in yaml_app.splitlines() if not ligne.lstrip().startswith("#"))
+    assert "valueFrom" not in hors_commentaires, "l'app ne dépend plus d'aucun secret"
+    for dossier in ("shared/bl_core", "src/app_administration/bl_core"):
+        assert not (ROOT / dossier / "teams.py").exists()
+        assert not (ROOT / dossier / "notifications.py").exists()
+    for fichier in [*ROOT.glob("jobs/*.py"), *ROOT.glob("shared/bl_core/*.py"),
+                    ROOT / "src/app_administration/app.py",
+                    ROOT / "src/app_administration/app.yaml"]:
+        texte = fichier.read_text()
+        assert "BL_TEAMS" not in texte and "webhook" not in texte.lower(), fichier
+        assert "powerplatform" not in texte and "sig=" not in texte, fichier

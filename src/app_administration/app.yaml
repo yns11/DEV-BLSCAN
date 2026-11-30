@@ -10,9 +10,8 @@
 #     (Lakebase), à ajouter dans Edit ▸ Resources avec la clé « postgres » ;
 #   * l'identité SSO de l'utilisateur (en-têtes HTTP).
 #
-# Les deux secrets de la solution vivent dans le secret scope Databricks
-# « bldemat_scan », jamais ici : le client secret Entra ID (lu par les jobs) et
-# l'URL du flux Teams EDI (lue par l'app, via la ressource ci-dessous).
+# Aucun secret ici : le client secret Entra ID, lu par les jobs, vit dans le
+# secret scope Databricks « bldemat_scan ». L'application n'en utilise aucun.
 # =============================================================================
 command: ["streamlit", "run", "app.py", "--server.headless=true"]
 env:
@@ -82,24 +81,3 @@ env:
     value: "4194304"
   - name: BL_MAX_DIMENSION_PX
     value: "3508"
-
-  # --- Notification Teams -----------------------------------------------------
-  # Nouvelle réception (créée automatiquement ou après validation).
-  # VIDE EXPRÈS : les notifications de réception sont désactivées.
-  - name: BL_TEAMS_WEBHOOK_RECEPTION
-    value: ""
-  # Passage EDI NOK -> OK depuis la fiche BL.
-  # L'URL du flux contient une signature qui suffit à publier dans le canal :
-  # elle ne doit PAS figurer dans ce fichier (dépôt public). Elle vient d'un
-  # secret Databricks, rattaché à l'app comme ressource « Secret » de clé
-  # « teams-webhook-edi » (Edit ▸ Resources). Voir GUIDE.md, « Déployer une
-  # nouvelle version ».
-  - name: BL_TEAMS_WEBHOOK_EDI
-    valueFrom: teams-webhook-edi
-  - name: BL_TEAMS_TIMEOUT_S
-    value: "8"
-  # flow  (défaut) l'app envoie les e-mails + le marqueur {{MENTIONS}} ; le flux
-  #       Power Automate croise ces e-mails avec les membres de l'équipe.
-  # texte noms en clair, sans mention.
-  - name: BL_TEAMS_MENTION_MODE
-    value: "flow"

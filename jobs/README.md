@@ -4,9 +4,8 @@ Six tâches, à créer dans l'interface Databricks (Lakeflow Jobs ▸ Create job
 tâche « Notebook » sur compute **serverless**). Les six scripts sont des
 **notebooks Databricks au format source** : dans un dossier Git, ils
 apparaissent sans extension (`jobs/traitement_scans`) et s'exécutent tels
-quels, sans conversion. Il n'y a **ni bundle, ni
-job d'envoi de notifications** : les cartes Teams sont publiées directement au
-moment de l'événement.
+quels, sans conversion. Il n'y a **ni bundle, ni notification** : la solution
+n'envoie rien dans Teams.
 
 Les deux premières forment le **pipeline de scan** ; les autres sont reprises
 sans changement de la solution d'origine.
@@ -14,7 +13,7 @@ sans changement de la solution d'origine.
 | Script | Rôle | Planification conseillée |
 |---|---|---|
 | `ingestion_scans.py` | Relève la boîte de scan via **Microsoft Graph**, contrôle chaque pièce jointe (expéditeur, alias → sens, octets `%PDF-`, taille, nombre de pages) et la dépose dans `scans_recus`. Aucune analyse. | `*/10 * * * *` |
-| `traitement_scans.py` | **Découpe** le scan s'il contient plusieurs bordereaux (lecture page par page, puis règles de `segmentation.py`) ; pour chaque bordereau, appelle le modèle vision sur toutes ses pages ensemble et applique la règle de décision : création automatique du BL + notification Teams, ou mise en validation humaine avec le motif. Un découpage douteux part en confirmation humaine. | `5-59/10 * * * *` |
+| `traitement_scans.py` | **Découpe** le scan s'il contient plusieurs bordereaux (lecture page par page, puis règles de `segmentation.py`) ; pour chaque bordereau, appelle le modèle vision sur toutes ses pages ensemble et applique la règle de décision : création automatique du BL, ou mise en validation humaine avec le motif. Un découpage douteux part en confirmation humaine. | `5-59/10 * * * *` |
 | `sync_referentiels_erp.py` | Historise le staging Delta, synchronise tiers et DESADV achat par lots (avec `statut_edi` issu de `messagestate`), gère renommages/inactivations et recalcule le rapprochement BL ⇄ DESADV dans les deux sens. | quotidienne, 05h30 |
 | `rapports_activite.py` | Produit les rapports d'activité PDF **échus** (journalier de la veille, plus hebdo/mensuel/trimestriel/annuel dès qu'ils se clôturent), analyse rédigée par le modèle comprise. | quotidienne, 03h30 |
 | `maintenance.py` | Brouillons interrompus, exécutions de job restées `STARTED`, **verrous de validation oubliés**, **analyses interrompues** (`EN_ANALYSE` → `RECU`) et **purge du PDF source** des scans terminés. | quotidienne, 04h00 |
@@ -78,7 +77,6 @@ manque, le message d'erreur porte la commande exacte à lancer.
 | Key | Exemple / défaut |
 |---|---|
 | `llm_endpoint` | `databricks-claude-opus-4-8` — **vide = tous les scans partent en validation, sans pré-remplissage** |
-| `teams_webhook_reception` | URL du flux Teams *(facultatif)* |
 | `auto_sans_desadv` | `false` — création automatique sur code tiers reconnu **sans** avis d'expédition. Laisser `false` jusqu'à avoir mesuré la précision réelle sur votre parc. |
 | `max_scans` | `40` (1–500) scans par exécution — les bordereaux issus d'un lot comptent chacun pour un |
 | `dpi` | `150` (72–400) pour la rasterisation |
@@ -191,7 +189,7 @@ c'est le **même** `decision.py` et le même `extraction.py` que l'application.
 `cache.py` bascule automatiquement sur `functools.lru_cache` hors application.
 
 Hors dossier Git (scripts déposés à plat), poser `shared/bl_core/` — **en
-entier**, les 19 fichiers — à côté des scripts.
+entier**, les 17 fichiers — à côté des scripts.
 
 ⚠️ **Streamlit n'est PAS installé dans un environnement de tâche.** Les modules
 métier de `bl_core` s'importent sans lui, mais deux modules en dépendent et sont

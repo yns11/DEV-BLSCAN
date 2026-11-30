@@ -7,7 +7,7 @@
 
 Crée un volume réaliste de BL (5 000 par défaut) et TOUTES les lignes liées
 (fournisseurs, clients, adresses, sites logistiques, gestionnaires,
-portefeuilles, PLA, DESADV, pages scannées, audit, notifications, qualité IA)
+portefeuilles, PLA, DESADV, pages scannées, audit, qualité IA)
 afin d'alimenter le tableau de bord, les rapports et les écrans de
 rapprochement.
 
@@ -232,6 +232,8 @@ SUPPRESSIONS = [
     ("audit_bl", "id_bl LIKE %(p)s"),
     ("suivi_bl", "id_bl LIKE %(p)s"),
     ("base_desadv", "numero_bl LIKE %(p)s"),
+    # Plus alimentée (notifications Teams retirées) : on y efface seulement
+    # ce qu'une simulation antérieure a pu y laisser.
     ("notifications", "event_key LIKE %(p)s"),
     ("qualite_extraction", "numero_bl LIKE %(p)s"),
     ("portefeuilles", "code_gestionnaire LIKE %(p)s OR nom_fournisseur LIKE %(p)s"),
@@ -352,7 +354,7 @@ def generer(cursor, args) -> dict:
     utilisateurs = [f"{p.lower()}.{n.lower()}@simulation.invalid"
                     for p, n in zip(_PRENOMS, _NOMS)]
 
-    bls, pages, desadv, audits, notifs, qualites = [], [], [], [], [], []
+    bls, pages, desadv, audits, qualites = [], [], [], [], []
     compteurs = {"reception": 0, "expedition": 0, "archivage": 0,
                  "supprimes": 0, "brouillons": 0, "edi_nok": 0, "desadv": 0}
 
@@ -441,18 +443,6 @@ def generer(cursor, args) -> dict:
             audits.append((id_bl, "FINALISATION", str(args.pages_par_bl),
                            saisie_par, saisie_le))
 
-        # Notification Teams : une par nouvelle réception (comme l'app).
-        if type_op == "RECEPTION" and doc_statut == "COMPLET":
-            envoyee = alea.random() < 0.94
-            notifs.append((
-                _id(prefixe, "notif", index), "NOUVELLE_RECEPTION", numero,
-                f"Nouvelle réception — BL {numero} ({tiers})",
-                alea.choice(gestionnaires)[1], envoyee,
-                saisie_le if envoyee else None,
-                None if envoyee else "HTTP 504 : Gateway Timeout",
-                saisie_le, saisie_par,
-            ))
-
         # Qualité de l'extraction IA : 2 mesures pour ~30 % des BL.
         if alea.random() < 0.30:
             for champ, precision in (("numero_bl", 0.93), ("tiers", 0.87)):
@@ -492,13 +482,6 @@ def generer(cursor, args) -> dict:
             f"INSERT INTO {schema}.audit_bl "
             "(id_bl, evenement, valeur_apres, modifie_par, modifie_le) "
             "VALUES (%s, %s, %s, %s, %s)", lot)
-    for lot in _lots(notifs):
-        cursor.executemany(
-            f"INSERT INTO {schema}.notifications "
-            "(event_key, type_notif, numero_bl, message, destinataires, envoyee, "
-            " envoyee_le, erreur_envoi, cree_le, cree_par) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-            "ON CONFLICT (event_key) DO NOTHING", lot)
     for lot in _lots(qualites):
         cursor.executemany(
             f"INSERT INTO {schema}.qualite_extraction "
@@ -525,7 +508,7 @@ def generer(cursor, args) -> dict:
     compteurs.update({"bl": len(bls), "pages": len(pages), "tiers":
                       len(fournisseurs) + len(clients),
                       "gestionnaires": len(gestionnaires),
-                      "notifications": len(notifs), "mesures_ia": len(qualites)})
+                      "mesures_ia": len(qualites)})
     return compteurs
 
 

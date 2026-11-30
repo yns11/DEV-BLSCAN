@@ -62,7 +62,7 @@ VUES_ADMINISTRATION = {
                     ROLE_FINANCE: LECTURE, ROLE_ADMIN: MODIFICATION},
     "Fournisseurs": {ROLE_ADMIN: MODIFICATION},
     "Clients": {ROLE_ADMIN: MODIFICATION},
-    "Notifications": {ROLE_APPROS: LECTURE, ROLE_ADV: LECTURE, ROLE_ADMIN: LECTURE},
+
     # « Tout le reste » du module Gestion : administrateurs métier uniquement.
     "Gestionnaires": {ROLE_ADMIN: MODIFICATION},
     "Portefeuilles": {ROLE_ADMIN: MODIFICATION},

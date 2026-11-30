@@ -128,10 +128,7 @@ def modules(job, depot, lot, lu=None, modele_actif=True):
         rasteriser=lambda contenu, dpi=150: list(contenu),
         est_blanche=lambda image: lot[image] == "blanche",
         extraire_pages=lambda contenu, index: bytes(contenu[i] for i in index))
-    notifications = types.SimpleNamespace(
-        notifier_nouvelle_reception=lambda **k: (True, ""))
-    return (decision, extraction, notifications, depot, scan_pdf,
-            segmentation), lectures
+    return (decision, extraction, depot, scan_pdf, segmentation), lectures
 
 
 def bl(numero, page, debut=None):

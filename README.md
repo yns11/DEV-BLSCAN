@@ -24,7 +24,7 @@ Copieur ──mail──▶ Boîte M365 ──Graph──▶ ingestion_scans ─
                     ┌─────────────────────────┴──────────────────────┐
               recoupement sûr                                  doute
                     │                                             │
-              BL créé + Teams                        Scans à valider (app)
+              BL créé                                Scans à valider (app)
               origine SCAN_AUTO                      → BL, origine SCAN_VALIDE
 ```
 
@@ -35,10 +35,10 @@ Copieur ──mail──▶ Boîte M365 ──Graph──▶ ingestion_scans ─
   par l'IA, contrôle d'unicité en direct, verrou de prise en charge),
   supervision du pipeline, dépôt manuel de PDF en repli, tableau de bord,
   rapports d'activité PDF (journalier → annuel), vues BL, DESADV, rapprochement
-  BL/DESADV, référentiels, audit, qualité IA, rôles et notifications.
+  BL/DESADV, référentiels, audit, qualité IA et rôles.
 - `shared/bl_core` : cœur partagé par l'app **et** les jobs — configuration,
   RBAC, transactions, repository, client Microsoft Graph, **règle de décision**,
-  rasterisation des scans, extraction IA, rapports, cartes Teams, PDF, design
+  rasterisation des scans, extraction IA, rapports, PDF, design
   system.
 - `jobs` : `ingestion_scans` (relève la boîte), `traitement_scans` (analyse et
   décide), plus la synchronisation ERP, les rapports, la maintenance et le
@@ -90,8 +90,8 @@ automatiquement ou validés par un gestionnaire.
 - **L'IA n'est jamais bloquante** : endpoint absent ou en échec, le pipeline
   continue — tous les scans partent simplement en validation sans
   pré-remplissage, et les rapports sont produits sans l'analyse rédigée.
-- **Notifications Teams *best effort*** : la trace en base est écrite d'abord et
-  fait foi ; une indisponibilité de Teams n'annule jamais la création d'un BL.
+- **Aucune notification Teams** : la fonctionnalité a été retirée. Le suivi se
+  fait dans l'application (Scans à valider, Scans reçus, rapports).
 - **Les modules métier de `bl_core` s'importent sans Streamlit**, ce qui permet
   aux tâches Lakeflow de réutiliser le même code que l'application
   (`cache.py` bascule sur `lru_cache` hors application). Deux exceptions

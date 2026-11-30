@@ -238,20 +238,7 @@ def collecter(periodicite: str, debut: datetime.date, fin: datetime.date,
                               for v, n in serie.head(12).items()]
         metriques["par_plage"].sort(key=lambda x: x["valeur"])
 
-    # --- Sources annexes : notifications et qualité IA ---------------------
-    try:
-        notifications = repository.notifications_periode(debut, fin)
-        envoyees = int(notifications["envoyee"].fillna(False).astype(bool).sum()) \
-            if not notifications.empty else 0
-        metriques["notifications"] = {
-            "total": int(len(notifications)),
-            "envoyees": envoyees,
-            "echecs": int(len(notifications)) - envoyees,
-        }
-    except Exception as exc:                       # table absente / non accordée
-        logger.warning("Notifications indisponibles pour le rapport : %s", exc)
-        metriques["notifications"] = {"total": 0, "envoyees": 0, "echecs": 0}
-
+    # --- Source annexe : qualité IA ----------------------------------------
     try:
         qualite = repository.qualite_periode(debut, fin)
         metriques["qualite_ia"] = [
@@ -312,7 +299,7 @@ def commentaire_ia(metriques: dict) -> tuple[str, bool]:
     charge = {cle: metriques[cle] for cle in (
         "libelle", "debut", "fin", "jours", "courant", "precedent",
         "precedent_libelle", "variations", "top_tiers", "pires_tiers",
-        "par_quai", "par_plage", "notifications", "qualite_ia")
+        "par_quai", "par_plage", "qualite_ia")
         if cle in metriques}
     try:
         texte = llm.completer(
@@ -708,19 +695,8 @@ def generer_pdf(metriques: dict, analyse: str, genere_par: str) -> bytes:
              [[p["valeur"], str(p["bl"])]
               for p in metriques.get("par_utilisateur", [])[:10]])
 
-    # --- Notifications et qualité IA --------------------------------------
-    _titre_section(pdf, "Notifications Teams et qualité de l'extraction IA", bloc=60)
-    notifications = metriques.get("notifications", {})
-    _cartes(pdf, [
-        ("Notifications émises", str(notifications.get("total", 0)),
-         "nouvelles réceptions", _ENCRE),
-        ("Publiées dans Teams", str(notifications.get("envoyees", 0)),
-         f"{_pourcent(notifications.get('envoyees', 0), notifications.get('total', 0)):.0f} % "
-         "des envois", _VERT),
-        ("En échec", str(notifications.get("echecs", 0)),
-         "à rejouer si nécessaire",
-         _ROUGE if notifications.get("echecs") else _ENCRE),
-    ])
+    # --- Qualité IA --------------------------------------------------------
+    _titre_section(pdf, "Qualité de l'extraction IA", bloc=45)
     _tableau(pdf,
              [("Champ extrait", 100, Align.L), ("Mesures", 45, Align.R),
               ("Précision", 45, Align.R)],

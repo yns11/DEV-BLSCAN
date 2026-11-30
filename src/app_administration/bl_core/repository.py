@@ -32,7 +32,7 @@ def libelle_statut(statut_bl: str) -> str:
     """Libellé lisible de l'état EDI d'un BL.
 
     Vit ici, à côté de la constante qu'il traduit, et non dans `ui` : les
-    tâches Lakeflow en ont besoin pour les notifications, et `ui` importe
+    tâches Lakeflow en ont besoin, et `ui` importe
     Streamlit — absent de l'environnement d'un job. `ui.libelle_statut` reste
     disponible pour l'application, par réexport."""
     return "✅ OK" if statut_bl == STATUT_OK else "🟥 EDI NOK"
@@ -185,115 +185,12 @@ def lister_gestionnaires() -> list[str]:
     return df["code_gestionnaire"].tolist() if df is not None else []
 
 
-@cache_lecture(ttl=300)
-def gestionnaires_pour_fournisseur(nom_fournisseur: str) -> list[dict]:
-    """Gestionnaires actifs dont le portefeuille contient ce fournisseur.
-
-    Renvoie [{"code", "email", "nom"}] : la notification Teams s'en sert pour
-    @mentionner les personnes concernées. Un gestionnaire sans e-mail est
-    affiché en texte simple (pas de mention)."""
-    if not nom_fournisseur:
-        return []
-    s = get_settings()
-    df = _run(
-        f"SELECT g.code_gestionnaire, g.email, "
-        "COALESCE(NULLIF(btrim(g.nom_affichage), ''), g.code_gestionnaire) AS nom "
-        f"FROM {s.pg_schema}.portefeuilles p "
-        f"JOIN {s.pg_schema}.gestionnaires g "
-        "  ON g.code_gestionnaire = p.code_gestionnaire AND g.actif = true "
-        "WHERE p.nom_fournisseur = %(frs)s ORDER BY g.code_gestionnaire",
-        params={"frs": nom_fournisseur},
-        fetch=True,
-    )
-    if df is None or df.empty:
-        return []
-    return [
-        {"code": ligne["code_gestionnaire"],
-         "email": (ligne["email"] or "").strip(),
-         "nom": ligne["nom"]}
-        for _, ligne in df.iterrows()
-    ]
-
-
-@cache_lecture(ttl=300)
-def fournisseur_pour_bl(numero_bl: str, sens: str) -> Optional[str]:
-    """Tiers annoncé par l'avis d'expédition (DESADV) du sens donné pour ce
-    numéro de BL — None si absent (l'utilisateur choisira manuellement)."""
-    s = get_settings()
-    df = _run(
-        f"SELECT nom_fournisseur FROM {s.pg_schema}.base_desadv "
-        "WHERE upper(numero_bl) = upper(%(num)s) AND sens = %(sens)s "
-        "AND actif = true LIMIT 1",
-        params={"num": numero_bl, "sens": sens},
-        fetch=True,
-    )
-    if df is None or df.empty:
-        return None
-    return df["nom_fournisseur"].iloc[0]
-
-
-@cache_lecture(ttl=300)
-def quai_pla(tiers: str) -> Optional[str]:
-    """Quai défini dans le protocole logistique (PLA) du tiers, ou None.
-    L'app Création l'utilise pour pré-remplir le champ Quai (défaut B15)."""
-    if not tiers:
-        return None
-    s = get_settings()
-    df = _run(f"SELECT code_quai FROM {s.pg_schema}.pla WHERE nom_fournisseur = %(t)s",
-              params={"t": tiers}, fetch=True)
-    if df is None or df.empty:
-        return None
-    return df["code_quai"].iloc[0]
-
-
-def roles_utilisateur(utilisateur: str) -> list[str]:
-    """Rôles RBAC de l'utilisateur (email, insensible à la casse). Liste vide
-    si aucun rôle. Les erreurs sont propagées afin que la couche RBAC ferme
-    l'accès par sécurité.
-
-    **Volontairement NON mise en cache.** Chaque application tourne dans son
-    propre processus, avec son propre cache : un cache ici rendait un retrait
-    de droit invisible de l'app Création tant que l'entrée n'expirait pas,
-    alors que l'app Administration, qui vide le sien après modification, le
-    voyait immédiatement. Une décision d'autorisation ne doit jamais être
-    servie depuis un état périmé. Le coût est d'une lecture indexée sur une
-    table minuscule, une fois par rendu."""
-    s = get_settings()
-    df = _run(
-        f"SELECT role FROM {s.pg_schema}.roles_utilisateurs "
-        "WHERE lower(utilisateur) = lower(%(u)s) "
-        "AND (expire_le IS NULL OR expire_le > now())",
-        params={"u": utilisateur or ""}, fetch=True)
-    return df["role"].tolist() if df is not None else []
-
-
-@cache_lecture(ttl=300)
-def bls_desadv_pour_tiers(tiers: str, sens: str, limite: int = 200) -> list[str]:
-    """Numéros de BL annoncés (DESADV) pour un tiers donné dans un sens
-    (ACHAT/VENTE). Sert de contexte au rapprochement IA du numéro de BL
-    (préfixe/suffixe). Correspondance exacte sur le nom du tiers."""
-    if not tiers:
-        return []
-    s = get_settings()
-    df = _run(
-        f"SELECT numero_bl FROM {s.pg_schema}.base_desadv "
-        "WHERE nom_fournisseur = %(t)s AND sens = %(sens)s AND actif = true "
-        "ORDER BY integrationdate DESC NULLS LAST, numero_bl LIMIT %(lim)s",
-        params={"t": tiers, "sens": sens, "lim": limite},
-        fetch=True,
-    )
-    return df["numero_bl"].tolist() if df is not None and not df.empty else []
-
-
-def vider_caches_referentiels() -> None:
-    """À appeler après un CRUD sur un référentiel (app Administration)."""
     lister_tiers.clear()
     lister_tous_tiers.clear()
     lister_adresses.clear()
     adresses_par_tiers.clear()
     lister_quais.clear()
     lister_gestionnaires.clear()
-    gestionnaires_pour_fournisseur.clear()
     fournisseur_pour_bl.clear()
     bls_desadv_pour_tiers.clear()
     quai_pla.clear()
@@ -534,65 +431,6 @@ def lire_portefeuilles(gestionnaire: str = "", fournisseur: str = "") -> pd.Data
 
 
 # ---------------------------------------------------------------------------
-# Notifications (journal EDI NOK -> OK ; affichées en lecture dans l'app Admin)
-# ---------------------------------------------------------------------------
-def enregistrer_notification(type_notif: str, numero_bl: str, message: str,
-                             utilisateur: str, commentaire: str = "",
-                             destinataires: str = "",
-                             idempotency_key: str | None = None) -> int:
-    """Journalise l'événement notifiable et renvoie son identifiant.
-
-    L'envoi Teams est réalisé juste après par l'application (module `teams`) ;
-    `marquer_notification_envoyee` enregistre son résultat. La clé
-    d'idempotence évite qu'un double clic produise deux lignes.
-    """
-    s = get_settings()
-    key = idempotency_key or hashlib.sha256(
-        f"{type_notif}|{(numero_bl or '').strip().upper()}|{message}".encode("utf-8")
-    ).hexdigest()
-    with database.transaction() as tx:
-        event = tx.fetch_one(
-            f"INSERT INTO {s.pg_schema}.notifications "
-            "(event_key, type_notif, numero_bl, message, commentaire, "
-            " destinataires, cree_par) "
-            "VALUES (%(key)s, %(t)s, %(num)s, %(msg)s, %(com)s, %(dest)s, %(par)s) "
-            "ON CONFLICT (event_key) DO UPDATE SET event_key = EXCLUDED.event_key "
-            "RETURNING id",
-            {"key": key, "t": type_notif, "num": numero_bl, "msg": message,
-             "com": commentaire or None, "dest": destinataires or None,
-             "par": utilisateur},
-        )
-    return int(event["id"])
-
-
-def marquer_notification_envoyee(notification_id: int, succes: bool,
-                                 erreur: str = "") -> None:
-    """Résultat de l'envoi Teams (best effort : n'interrompt jamais le métier)."""
-    s = get_settings()
-    try:
-        _run(
-            f"UPDATE {s.pg_schema}.notifications SET envoyee = %(ok)s, "
-            "envoyee_le = CASE WHEN %(ok)s THEN now() ELSE envoyee_le END, "
-            "erreur_envoi = %(err)s WHERE id = %(id)s",
-            params={"ok": succes, "err": (erreur or None) if not succes else None,
-                    "id": notification_id},
-        )
-    except Exception:
-        logger.exception("Impossible de tracer l'envoi de la notification %s",
-                         notification_id)
-
-
-def lister_notifications(limite: int = 200) -> pd.DataFrame:
-    s = get_settings()
-    return _run(
-        f"SELECT cree_le, type_notif, numero_bl, message, commentaire, "
-        "destinataires, cree_par, envoyee, envoyee_le, erreur_envoi "
-        f"FROM {s.pg_schema}.notifications "
-        "ORDER BY cree_le DESC LIMIT %(lim)s",
-        params={"lim": limite}, fetch=True)
-
-
-# ---------------------------------------------------------------------------
 # Rapports d'activité périodiques
 # ---------------------------------------------------------------------------
 def bl_periode(debut: datetime.date, fin: datetime.date) -> pd.DataFrame:
@@ -607,14 +445,6 @@ def bl_periode(debut: datetime.date, fin: datetime.date) -> pd.DataFrame:
         f"FROM {s.pg_schema}.suivi_bl "
         "WHERE date_reception BETWEEN %(d)s AND %(f)s",
         params={"d": debut, "f": fin}, fetch=True)
-
-
-def notifications_periode(debut: datetime.date, fin: datetime.date) -> pd.DataFrame:
-    s = get_settings()
-    return _run(
-        f"SELECT type_notif, envoyee FROM {s.pg_schema}.notifications "
-        "WHERE cree_le >= %(d)s AND cree_le < %(f)s",
-        params={"d": debut, "f": fin + datetime.timedelta(days=1)}, fetch=True)
 
 
 def qualite_periode(debut: datetime.date, fin: datetime.date) -> pd.DataFrame:
