@@ -119,7 +119,7 @@ actif.
 | `schema_erp` | `bronze_erp` |
 | `catalogue_staging` | `emotors_data_champions` |
 | `schema_staging` | `bl_scan_staging` |
-| `sales_desadv_enabled` | `false` (ou `true` pour le DESADV vente) |
+| `sales_desadv_enabled` | `true` — les avis d'expédition **vente** sont synchronisés ; `false` pour les désactiver |
 
 Ce job est le **carburant de l'automatisation** : sans DESADV à jour, la voie de
 confiance maximale ne se déclenche jamais et tous les scans partent en

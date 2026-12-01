@@ -7,7 +7,7 @@
 
 Crée un volume réaliste de BL (5 000 par défaut) et TOUTES les lignes liées
 (fournisseurs, clients, adresses, sites logistiques, gestionnaires,
-portefeuilles, PLA, DESADV, pages scannées, audit, qualité IA)
+portefeuilles, DESADV, pages scannées, audit, qualité IA)
 afin d'alimenter les écrans de
 rapprochement.
 
@@ -109,24 +109,6 @@ _PRENOMS = ["Claire", "Julien", "Sofia", "Marc", "Awa", "Thomas", "Ines", "Paul"
             "Leila", "Antoine", "Camille", "Hugo"]
 _NOMS = ["Bernard", "Moreau", "Dubois", "Lefevre", "Garnier", "Perrin",
          "Rousseau", "Fontaine", "Mercier", "Blanchard", "Gauthier", "Roy"]
-_JOURS = ["Lundi", "Mardi", "Mercredi", "Jeudi", "Vendredi",
-          "Lundi, Mercredi", "Mardi, Jeudi", "Lundi, Mercredi, Vendredi"]
-_FREQUENCES = ["Hebdomadaire", "Bi-hebdomadaire", "Quotidienne", "Mensuelle"]
-_COMMENTAIRES = [
-    "", "", "", "", "",
-    "Palette filmee endommagee a l'arrivee",
-    "Chauffeur en retard, dechargement decale",
-    "Colis manquant sur la ligne 3",
-    "Emballage humide, reserve emise",
-    "Livraison partielle, reliquat annonce",
-    "Controle qualite a prevoir",
-    "Bon signe sans reserve",
-]
-# Plages horaires : mêmes valeurs que repository.PLAGES_HORAIRES, pondérées
-# pour reproduire une journée logistique réaliste (pic 08h-12h et 14h-16h).
-_PLAGES = ["00h-06h", "06h-08h", "08h-10h", "10h-12h", "12h-14h",
-           "14h-16h", "16h-18h", "18h-20h", "20h-00h"]
-_POIDS_PLAGES = [1, 6, 18, 20, 8, 17, 14, 6, 2]
 _TYPES_OP = ["RECEPTION", "EXPEDITION", "ARCHIVAGE_RECEPTION", "ARCHIVAGE_EXPEDITION"]
 _POIDS_TYPES = [46, 24, 18, 12]
 
@@ -237,7 +219,6 @@ SUPPRESSIONS = [
     ("notifications", "event_key LIKE %(p)s"),
     ("qualite_extraction", "numero_bl LIKE %(p)s"),
     ("portefeuilles", "code_gestionnaire LIKE %(p)s OR nom_fournisseur LIKE %(p)s"),
-    ("pla", "nom_fournisseur LIKE %(p)s"),
     ("sites_logistiques", "entite LIKE %(p)s OR adresse LIKE %(p)s"),
     ("adresses", "adresse LIKE %(p)s"),
     ("gestionnaires", "code_gestionnaire LIKE %(p)s"),
@@ -274,15 +255,6 @@ def _lots(sequence, taille: int = 1000):
 def generer(cursor, args) -> dict:
     alea = random.Random(args.graine)
     schema, prefixe = args.pg_schema, args.prefixe
-
-    # --- Quais : on réutilise le référentiel réel (aucune ligne SIM créée). --
-    cursor.execute(f"SELECT code_quai FROM {schema}.quais WHERE actif = true "
-                   "ORDER BY code_quai")
-    quais = [ligne[0] for ligne in cursor.fetchall()]
-    if not quais:
-        raise RuntimeError(
-            "Aucun quai actif dans le référentiel : exécutez d'abord la "
-            "migration V001 (qui insère B15, B06EST, …).")
 
     # --- Adresses ---------------------------------------------------------
     adresses = [f"{prefixe}{rue} — {cp} {ville}" for rue, cp, ville in _VILLES]
@@ -337,17 +309,6 @@ def generer(cursor, args) -> dict:
         f"INSERT INTO {schema}.portefeuilles (code_gestionnaire, nom_fournisseur) "
         "VALUES (%s, %s) ON CONFLICT DO NOTHING", portefeuilles)
 
-    # --- PLA : protocole logistique de ~70 % des fournisseurs -------------
-    pla = [
-        (tiers, alea.choice(quais), alea.choice(_JOURS), alea.choice(_FREQUENCES))
-        for tiers in fournisseurs if alea.random() < 0.7
-    ]
-    cursor.executemany(
-        f"INSERT INTO {schema}.pla "
-        "(nom_fournisseur, code_quai, jours_livraison, frequence_livraison) "
-        "VALUES (%s, %s, %s, %s) ON CONFLICT (nom_fournisseur) DO NOTHING", pla)
-    quai_pla = {ligne[0]: ligne[1] for ligne in pla}
-
     # --- BL + lignes liées -------------------------------------------------
     modeles = _images_modeles() if args.pages_par_bl else []
     jours = (args.date_max - args.date_min).days
@@ -374,14 +335,13 @@ def generer(cursor, args) -> dict:
         numero = f"{prefixe}{'V' if vente else 'A'}-{index + 1:06d}"
         id_bl = _id(prefixe, "bl", index)
 
-        plage = None if archivage else alea.choices(_PLAGES, weights=_POIDS_PLAGES, k=1)[0]
-        quai = None if archivage else (quai_pla.get(tiers) or alea.choice(quais))
+        # Plage horaire, quai et commentaire ne sont plus portés par les BL.
+        plage = quai = commentaire = None
         # État EDI : uniquement porté par les nouvelles réceptions.
         statut = "1"
         if type_op == "RECEPTION" and alea.random() < 0.16:
             statut = "0"
             compteurs["edi_nok"] += 1
-        commentaire = "" if archivage else alea.choice(_COMMENTAIRES)
 
         # Cycle de vie : très majoritairement COMPLET, quelques anomalies.
         tirage = alea.random()

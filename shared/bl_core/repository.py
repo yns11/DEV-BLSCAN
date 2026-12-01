@@ -58,19 +58,6 @@ def libelle_tiers(type_operation: str) -> str:
     return "Client" if type_operation in TYPES_VENTE else "Fournisseur"
 
 
-def operation_avec_plage_et_quai(type_operation: str) -> bool:
-    """Plage horaire, quai et commentaire : nouvelles réceptions/expéditions
-    uniquement (les archivages ne portent que numéro, date et tiers)."""
-    return type_operation in (TYPE_RECEPTION, TYPE_EXPEDITION)
-
-
-
-
-
-# --- Plages horaires -------------------------------------------------------
-PLAGES_HORAIRES = ["00h-06h"] + [f"{h:02d}h-{h + 2:02d}h" for h in range(6, 20, 2)] + ["20h-00h"]
-
-
 def maintenant_local() -> datetime.datetime:
     """Heure locale du site (le conteneur d'app tourne en UTC)."""
     try:
@@ -80,15 +67,7 @@ def maintenant_local() -> datetime.datetime:
     return datetime.datetime.now(fuseau)
 
 
-def plage_horaire_courante() -> str:
-    """Plage horaire contenant l'heure locale courante (préremplissage)."""
-    h = maintenant_local().hour
-    if h < 6:
-        return PLAGES_HORAIRES[0]
-    if h >= 20:
-        return PLAGES_HORAIRES[-1]
-    debut = 6 + ((h - 6) // 2) * 2
-    return f"{debut:02d}h-{debut + 2:02d}h"
+
 
 
 def _run(query: str, params: Optional[dict] = None, fetch: bool = False):
@@ -110,16 +89,6 @@ def lister_tiers(type_tiers: str) -> list[str]:
         fetch=True,
     )
     return df["name"].tolist() if df is not None else []
-
-
-@cache_lecture(ttl=300)
-def lister_quais() -> list[str]:
-    s = get_settings()
-    df = _run(
-        f"SELECT code_quai FROM {s.pg_schema}.quais WHERE actif = true ORDER BY code_quai",
-        fetch=True,
-    )
-    return df["code_quai"].tolist() if df is not None else []
 
 
 @cache_lecture(ttl=300)
@@ -204,20 +173,6 @@ def fournisseur_pour_bl(numero_bl: str, sens: str) -> Optional[str]:
     if df is None or df.empty:
         return None
     return df["nom_fournisseur"].iloc[0]
-
-
-@cache_lecture(ttl=300)
-def quai_pla(tiers: str) -> Optional[str]:
-    """Quai défini dans le protocole logistique (PLA) du tiers, ou None.
-    L'app Création l'utilise pour pré-remplir le champ Quai (défaut B15)."""
-    if not tiers:
-        return None
-    s = get_settings()
-    df = _run(f"SELECT code_quai FROM {s.pg_schema}.pla WHERE nom_fournisseur = %(t)s",
-              params={"t": tiers}, fetch=True)
-    if df is None or df.empty:
-        return None
-    return df["code_quai"].iloc[0]
 
 
 def roles_utilisateur(utilisateur: str) -> list[str]:
@@ -338,11 +293,9 @@ def vider_caches_referentiels() -> None:
     lister_tous_tiers.clear()
     lister_adresses.clear()
     adresses_par_tiers.clear()
-    lister_quais.clear()
     lister_gestionnaires.clear()
     fournisseur_pour_bl.clear()
     bls_desadv_pour_tiers.clear()
-    quai_pla.clear()
     # roles_utilisateur n'est pas mis en cache (autorisation toujours fraîche).
 
 
@@ -364,19 +317,13 @@ REFERENTIELS = {
                       "cles": ["code_gestionnaire"]},
     "portefeuilles": {"table": "portefeuilles", "colonnes": ["code_gestionnaire", "nom_fournisseur"],
                       "cles": ["code_gestionnaire", "nom_fournisseur"]},
-    "quais": {"table": "quais", "colonnes": ["code_quai"], "cles": ["code_quai"]},
     "adresses": {"table": "adresses", "colonnes": ["adresse"], "cles": ["adresse"]},
     "sites_logistiques": {"table": "sites_logistiques", "colonnes": ["entite", "adresse"],
                           "cles": ["entite", "adresse"]},
-    "pla": {"table": "pla",
-            "colonnes": ["nom_fournisseur", "code_quai", "jours_livraison",
-                         "frequence_livraison"],
-            "cles": ["nom_fournisseur"]},
     "roles": {"table": "roles_utilisateurs", "colonnes": ["utilisateur", "role"],
               "cles": ["utilisateur", "role"]},
 }
 
-QUAI_DEFAUT = "B15"
 
 
 def _table_referentiel(nom: str) -> tuple[str, list[str], list[str]]:
@@ -1188,7 +1135,7 @@ def lire_bl_pour_dashboard(date_min: Optional[datetime.date] = None,
         params["dmax"] = date_max
     where = " AND ".join(conditions)
     return _run(
-        f"SELECT id_bl, numero_bl, date_reception, plage_horaire, type_operation, "
+        f"SELECT id_bl, numero_bl, date_reception, type_operation, "
         f"statut_bl, nom_fournisseur, saisie_le "
         f"FROM {s.pg_schema}.suivi_bl WHERE {where}",
         params=params, fetch=True)
@@ -1213,10 +1160,7 @@ def numero_bl_disponible(numero_bl: str, type_operation: str) -> bool:
 def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
                          type_operation: str, utilisateur: str,
                          pages: list[bytes], origine: str,
-                         date_reception: Optional[datetime.date] = None,
-                         quai_reception: Optional[str] = None,
-                         comment_bl: str = "",
-                         plage_horaire: Optional[str] = None) -> None:
+                         date_reception: Optional[datetime.date] = None) -> None:
     """Crée un BL COMPLET avec toutes ses pages, **en une seule transaction**.
 
     Contrairement à la saisie interactive (insertion, puis pages, puis
@@ -1237,18 +1181,17 @@ def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
             tx.execute(
                 f"""
                 INSERT INTO {s.pg_schema}.suivi_bl
-                  (id_bl, numero_bl, date_reception, plage_horaire, nom_fournisseur,
-                   quai_reception, comment_bl, saisie_par, saisie_le,
+                  (id_bl, numero_bl, date_reception, nom_fournisseur,
+                   saisie_par, saisie_le,
                    type_operation, est_supprime, source_donnee, document_statut,
                    origine, version)
                 VALUES
-                  (%(id)s, %(num)s, %(dr)s, %(plage)s, %(frs)s, %(quai)s,
-                   %(com)s, %(par)s, now(), %(op)s, false, 'MANUEL',
+                  (%(id)s, %(num)s, %(dr)s, %(frs)s,
+                   %(par)s, now(), %(op)s, false, 'MANUEL',
                    'COMPLET', %(orig)s, 1)
                 """,
                 {"id": id_bl, "num": numero_bl, "dr": date_reception,
-                 "plage": plage_horaire, "frs": nom_fournisseur,
-                 "quai": quai_reception, "com": comment_bl,
+                 "frs": nom_fournisseur,
                  "par": utilisateur, "op": type_operation, "orig": origine})
             for index, image in enumerate(pages):
                 if len(image) > s.max_image_bytes:
@@ -1271,48 +1214,7 @@ def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
         raise ValueError(f"Le numéro de BL « {numero_bl} » existe déjà.") from None
 
 
-def inserer_bl(
-    id_bl: str,
-    numero_bl: str,
-    nom_fournisseur: str,
-    type_operation: str,
-    utilisateur: str,
-    date_reception: Optional[datetime.date] = None,
-    quai_reception: Optional[str] = None,
-    comment_bl: str = "",
-    plage_horaire: Optional[str] = None,
-) -> None:
-    """Lève ValueError si le numéro de BL existe déjà (contrainte d'unicité :
-    la vérification à la saisie ne suffit pas en cas de créations simultanées)."""
-    s = get_settings()
-    numero_bl = normalize_bl_number(numero_bl)
-    try:
-        with database.transaction() as tx:
-            tx.execute(
-                f"""
-                INSERT INTO {s.pg_schema}.suivi_bl
-                  (id_bl, numero_bl, date_reception, plage_horaire, nom_fournisseur,
-                   quai_reception, comment_bl, saisie_par, saisie_le,
-                   type_operation, est_supprime, source_donnee, document_statut, version)
-                VALUES
-                  (%(id)s, %(num)s, %(dr)s, %(plage)s, %(frs)s, %(quai)s,
-                   %(com)s, %(par)s, now(), %(op)s, false, 'MANUEL', 'BROUILLON', 1)
-                """,
-                {
-                    "id": id_bl,
-                    "num": numero_bl,
-                    "dr": date_reception,
-                    "plage": plage_horaire,
-                    "frs": nom_fournisseur,
-                    "quai": quai_reception,
-                    "com": comment_bl,
-                    "par": utilisateur,
-                    "op": type_operation,
-                },
-            )
-            _auditer_tx(tx, id_bl, "CREATION", utilisateur, apres=numero_bl)
-    except psycopg.errors.UniqueViolation:
-        raise ValueError(f"Le numéro de BL « {numero_bl} » existe déjà.") from None
+
 
 
 def enregistrer_page(id_bl: str, index_page: int, image_bytes: bytes) -> None:
@@ -1499,9 +1401,9 @@ def rechercher_bl(
     params_page["off"] = max(page - 1, 0) * page_size
     df = _run(
         f"""
-        SELECT id_bl, numero_bl, date_reception, plage_horaire, nom_fournisseur, quai_reception,
-               statut_bl, comment_bl, saisie_par, saisie_le, modifie_par, modifie_le,
-               type_operation, est_supprime, desadv_rapproche, version
+        SELECT id_bl, numero_bl, date_reception, nom_fournisseur, sens,
+               saisie_par, saisie_le, modifie_par, modifie_le,
+               type_operation, origine, est_supprime, desadv_rapproche, version
         FROM {s.pg_schema}.suivi_bl
         WHERE {where}
         ORDER BY saisie_le DESC
@@ -1532,6 +1434,30 @@ def photos_pour_bls(ids_bl: list[str]) -> dict[str, list[str]]:
 
 
 @cache_lecture(ttl=3600, max_entries=200)
+def remplacer_pages_bl(id_bl: str, pages: dict, utilisateur: str) -> int:
+    """Remplace le contenu de pages d'un BL — `{id_photo: nouvelle image}` —
+    en une transaction. Sert à enregistrer une page redressée dans la
+    visionneuse. Renvoie le nombre de pages remplacées."""
+    if not pages:
+        return 0
+    s = get_settings()
+    with database.transaction() as tx:
+        for id_photo, image in pages.items():
+            if len(image) > s.max_image_bytes:
+                raise ValueError("La page pivotée dépasse la taille autorisée.")
+            modifiees = tx.execute(
+                f"UPDATE {s.pg_schema}.pieces_jointes_bl SET contenu = %(c)s, "
+                "sha256 = %(sha)s, taille_octets = %(taille)s "
+                "WHERE id_photo = %(idp)s AND id_bl = %(idb)s",
+                {"c": image, "sha": hashlib.sha256(image).hexdigest(),
+                 "taille": len(image), "idp": id_photo, "idb": id_bl})
+            if not modifiees:
+                raise ValueError("Cette page n'appartient plus à ce BL.")
+        _auditer_tx(tx, id_bl, "ROTATION_PAGES", utilisateur,
+                    apres=f"{len(pages)} page(s) pivotée(s)")
+    return len(pages)
+
+
 def telecharger_photo(id_photo: str) -> bytes:
     """Télécharge une page et vérifie son empreinte SHA-256."""
     s = get_settings()
@@ -1556,8 +1482,7 @@ def telecharger_photo(id_photo: str) -> bytes:
 # ---------------------------------------------------------------------------
 # Mise à jour / suppression logique (app Administration)
 # ---------------------------------------------------------------------------
-CHAMPS_MODIFIABLES = {"numero_bl", "date_reception", "plage_horaire", "nom_fournisseur",
-                      "quai_reception", "comment_bl"}
+CHAMPS_MODIFIABLES = {"numero_bl", "date_reception", "nom_fournisseur"}
 
 
 def mettre_a_jour_bl(

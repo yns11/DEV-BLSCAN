@@ -103,29 +103,10 @@ def _date_lue(texte: str) -> Optional[datetime.date]:
         return None
 
 
-def plage_horaire_de(horodatage: datetime.datetime, plages: list[str]) -> str:
-    """Plage horaire correspondant à l'heure du scan.
-
-    Le réceptionniste scanne le bordereau au moment de la réception : l'heure
-    d'arrivée du mail est donc un bon estimateur de la plage horaire, bien
-    meilleur qu'une valeur par défaut."""
-    heure = horodatage.hour
-    if heure < 6:
-        return plages[0]
-    if heure >= 20:
-        return plages[-1]
-    debut = 6 + ((heure - 6) // 2) * 2
-    attendu = f"{debut:02d}h-{debut + 2:02d}h"
-    return attendu if attendu in plages else plages[0]
-
-
 def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str],
             recu_le: datetime.datetime, *,
             desadv_pour_numero: Callable[[str], Optional[str]],
             numero_disponible: Callable[[str], bool],
-            quai_du_tiers: Callable[[str], Optional[str]],
-            quai_defaut: str,
-            plages: list[str],
             auto_sans_desadv: bool = False) -> Decision:
     """Décide du sort d'un scan analysé et prépare les champs du BL.
 
@@ -133,8 +114,7 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
     bordereau analysées ensemble). Les fonctions injectées interrogent la base :
 
     * ``desadv_pour_numero(numero)`` -> tiers annoncé par l'ERP, ou None ;
-    * ``numero_disponible(numero)``  -> False si le numéro existe déjà ;
-    * ``quai_du_tiers(tiers)``       -> quai du protocole logistique, ou None.
+    * ``numero_disponible(numero)``  -> False si le numéro existe déjà.
     """
     numero = (infos.get("numero_bl") or "").strip()
     tiers_reconnu, fiabilite = extraction.rapprocher_tiers(
@@ -146,14 +126,11 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
         "numero": numero,
         "fournisseur": tiers_reconnu or "",
         "date_reception": date_bl,
-        "plage_horaire": plage_horaire_de(recu_le, plages),
-        "commentaire": (infos.get("commentaire") or "").strip(),
         "date_lue": bool(_date_lue(infos.get("date", ""))),
         "fiabilite_tiers": fiabilite,
     }
 
     def _refuser(motif: str, confiance: str) -> Decision:
-        champs["quai"] = _quai(champs["fournisseur"], quai_du_tiers, quai_defaut)
         return Decision(False, confiance, motif, champs)
 
     # --- Contrôles bloquants ---------------------------------------------
@@ -180,7 +157,6 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
     if tiers_desadv:
         # Le DESADV fait foi sur le tiers : c'est la donnée de l'ERP.
         champs["fournisseur"] = tiers_desadv
-        champs["quai"] = _quai(tiers_desadv, quai_du_tiers, quai_defaut)
         if tiers_reconnu and tiers_reconnu != tiers_desadv:
             # Divergence à signaler sans bloquer : l'ERP reste la référence,
             # mais le gestionnaire doit pouvoir le savoir.
@@ -190,7 +166,6 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
         return Decision(True, CONFIANCE_DESADV, "", champs)
 
     # --- Voie 2 : code tiers reconnu au référentiel -----------------------
-    champs["quai"] = _quai(champs["fournisseur"], quai_du_tiers, quai_defaut)
     if fiabilite == "code" and tiers_reconnu:
         if not auto_sans_desadv:
             return _refuser(
@@ -213,15 +188,3 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
     return _refuser(
         f"Tiers non identifié au référentiel{f' (lu : « {detecte} »)' if detecte else ''}.",
         CONFIANCE_AUCUNE)
-
-
-def _quai(tiers: str, quai_du_tiers: Callable[[str], Optional[str]],
-          quai_defaut: str) -> str:
-    """Quai du protocole logistique du tiers, quai par défaut sinon.
-    Même règle que la saisie manuelle du projet d'origine."""
-    if tiers:
-        try:
-            return quai_du_tiers(tiers) or quai_defaut
-        except Exception:                    # table PLA absente / non accordée
-            return quai_defaut
-    return quai_defaut

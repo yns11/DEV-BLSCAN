@@ -30,11 +30,13 @@ Copieur ──mail──▶ Boîte M365 ──Graph──▶ ingestion_scans ─
 
 ## Contenu
 
-- `src/app_administration` : **l'unique application**. Validation contrôlée des
-  scans douteux (pages en grand, champs pré-remplis par l'IA), découpage des
-  scans de plusieurs bordereaux, suivi du pipeline et **lancement à la demande**
-  de la relève et de l'analyse, vues BL, avis d'expédition et rapprochement,
-  et une vue Gestion à onglets : référentiels, rôles, qualité IA, **paramètres**.
+- `src/app_administration` : **l'unique application**. Trois parties —
+  *Gestion des scans* (suivi, validation des scans douteux, découpage des
+  lots, lancement à la demande de la relève, de l'analyse et de
+  l'actualisation des avis), *Recherche de BL* (bordereaux, avis d'expédition,
+  rapprochement) et *Administration* (référentiels, rôles, qualité IA,
+  paramètres). Achat et vente partagent les mêmes vues ; le sens est une
+  colonne et un filtre.
 - `shared/bl_core` : cœur partagé par l'app **et** les jobs — configuration,
   RBAC, transactions, repository, client Microsoft Graph, **règle de décision**,
   rasterisation des scans, extraction IA, **pipeline partagé**, réglages, PDF, design

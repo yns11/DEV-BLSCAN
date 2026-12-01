@@ -329,3 +329,23 @@ def test_le_fichier_de_valeurs_locales_n_est_pas_versionne():
     assert not (ROOT / "jobs" / "parametres_locaux.json").exists()
     exemple = (ROOT / "jobs" / "parametres_locaux.exemple.json").read_text()
     assert "emotors" not in exemple.lower() and "themachineye" not in exemple.lower()
+
+
+def test_la_copie_de_bl_core_de_l_application_est_identique():
+    """L'application embarque une copie de `shared/bl_core` (Databricks Apps ne
+    déploie que son dossier). Elle doit être STRICTEMENT identique à la source,
+    composants compris — sinon l'application et les jobs divergent."""
+    import filecmp
+
+    source = ROOT / "shared" / "bl_core"
+    copie = ROOT / "src" / "app_administration" / "bl_core"
+
+    def fichiers(racine):
+        return sorted(f.relative_to(racine).as_posix() for f in racine.rglob("*")
+                      if f.is_file() and "__pycache__" not in f.parts)
+
+    assert fichiers(source) == fichiers(copie)
+    differents = [nom for nom in fichiers(source)
+                  if not filecmp.cmp(source / nom, copie / nom, shallow=False)]
+    assert not differents, f"Copie divergente : {differents}"
+    assert "composants/visionneuse/index.html" in fichiers(copie)

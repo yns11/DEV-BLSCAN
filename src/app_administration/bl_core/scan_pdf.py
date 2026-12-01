@@ -57,6 +57,38 @@ def compter_pages(pdf: bytes) -> int:
         document.close()
 
 
+def pivoter(image: bytes, angle: int, qualite: int = 85) -> bytes:
+    """Fait pivoter une page (JPEG) de `angle` degrés dans le sens horaire —
+    90, 180 ou 270. Renvoie l'image d'origine pour un angle nul.
+
+    Sert à enregistrer un BL dans le sens où le gestionnaire l'a redressé dans
+    la visionneuse : la rotation n'est plus seulement un confort d'affichage."""
+    angle = int(angle or 0) % 360
+    if angle == 0:
+        return image
+    if angle not in (90, 180, 270):
+        raise ValueError(f"Rotation non prise en charge : {angle}°.")
+    import io
+
+    from PIL import Image
+
+    with Image.open(io.BytesIO(image)) as source:
+        # PIL tourne dans le sens anti-horaire : on inverse.
+        tournee = source.convert("RGB").rotate(-angle, expand=True)
+    sortie = io.BytesIO()
+    tournee.save(sortie, format="JPEG", quality=qualite, optimize=True)
+    return sortie.getvalue()
+
+
+def appliquer_rotations(pages: list[bytes], rotations: dict | None) -> list[bytes]:
+    """Applique à chaque page la rotation choisie dans la visionneuse.
+    `rotations` : `{index de page: angle horaire}` (clés entières ou textes)."""
+    if not rotations:
+        return list(pages)
+    angles = {int(cle): int(valeur or 0) % 360 for cle, valeur in rotations.items()}
+    return [pivoter(page, angles.get(index, 0)) for index, page in enumerate(pages)]
+
+
 def rasteriser(pdf: bytes, dpi: int = 150, qualite: int = 72,
                progression=None, max_pages: int | None = None) -> list[bytes]:
     """Une image JPEG par page du PDF, dans l'ordre du document.

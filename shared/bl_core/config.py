@@ -105,6 +105,9 @@ class Settings:
     # Personnes autorisées à lancer le pipeline depuis l'application, en plus
     # des administrateurs métier.
     pipeline_operateurs: tuple[str, ...]
+    # Job Lakeflow qui synchronise tiers et avis d'expédition depuis l'ERP :
+    # son nom, ou son identifiant numérique. Lancé à la demande depuis l'app.
+    sync_job: str
     scan_verrou_minutes: int
     rbac_mode: str
     bootstrap_admins: tuple[str, ...]
@@ -221,6 +224,7 @@ def get_settings() -> Settings:
         rapprochement_debut_achat=_date("BL_RAPPROCHEMENT_DEBUT_ACHAT"),
         rapprochement_debut_vente=_date("BL_RAPPROCHEMENT_DEBUT_VENTE"),
         pipeline_operateurs=_csv("BL_PIPELINE_OPERATEURS"),
+        sync_job=os.environ.get("BL_SYNC_JOB", "sync_referentiels_erp").strip(),
         scan_verrou_minutes=scan_verrou,
         rbac_mode=rbac_mode,
         bootstrap_admins=_csv("BL_BOOTSTRAP_ADMINS"),

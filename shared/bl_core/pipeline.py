@@ -344,9 +344,6 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
         desadv_pour_numero=lambda num: repository.fournisseur_pour_bl(num, sens),
         numero_disponible=lambda num: repository.numero_bl_disponible(
             num, type_operation),
-        quai_du_tiers=repository.quai_pla,
-        quai_defaut=repository.QUAI_DEFAUT,
-        plages=repository.PLAGES_HORAIRES,
         auto_sans_desadv=get_settings().scan_auto_sans_desadv)
 
     trace = {**infos, **{cle: str(val) for cle, val in verdict.champs.items()}}
@@ -369,9 +366,7 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
         id_bl=id_bl, numero_bl=champs["numero"],
         nom_fournisseur=champs["fournisseur"],
         type_operation=type_operation, utilisateur=ACTEUR, pages=pages,
-        origine="SCAN_AUTO", date_reception=champs["date_reception"],
-        quai_reception=champs["quai"], comment_bl=champs["commentaire"],
-        plage_horaire=champs["plage_horaire"])
+        origine="SCAN_AUTO", date_reception=champs["date_reception"])
     repository.cloturer_scan(
         scan_id, repository.STATUT_SCAN_AUTO, confiance=verdict.confiance,
         extraction_json=trace, id_bl=id_bl, nb_pages=len(pages),
@@ -450,3 +445,82 @@ def reanalyser_lot(scan: dict, progression: Progression = None) -> str:
         raise RuntimeError("Le modèle n'a pu lire aucune page : la proposition "
                            "précédente est conservée.")
     return statut
+
+
+# ===========================================================================
+# 3. ACTUALISATION DES AVIS D'EXPÉDITION (synchronisation ERP)
+# ===========================================================================
+# La synchronisation lit l'ERP avec Spark : elle ne peut pas tourner dans
+# l'application. Celle-ci DÉCLENCHE donc le job Lakeflow existant et suit son
+# exécution. Le service principal de l'application doit avoir « Can manage
+# run » sur ce job.
+def _client_jobs():
+    from databricks.sdk import WorkspaceClient
+    return WorkspaceClient().jobs
+
+
+def lancer_sync_erp(jobs=None) -> int:
+    """Lance le job de synchronisation ERP. Renvoie l'identifiant de
+    l'exécution. `jobs` permet d'injecter une doublure du client."""
+    cible = get_settings().sync_job
+    if not cible:
+        raise RuntimeError("Aucun job de synchronisation n'est configuré "
+                           "(Gestion ▸ Paramètres ▸ Synchronisation ERP).")
+    jobs = jobs or _client_jobs()
+    droit = ("Vérifiez que le service principal de l'application a le droit "
+             "« Can manage run » sur ce job (page du job ▸ Permissions).")
+    try:
+        if cible.isdigit():
+            job_id = int(cible)
+        else:
+            trouves = [j for j in jobs.list(name=cible)]
+            if not trouves:
+                raise RuntimeError(
+                    f"Le job « {cible} » est introuvable ou invisible pour "
+                    f"l'application. {droit}")
+            if len(trouves) > 1:
+                raise RuntimeError(
+                    f"Plusieurs jobs s'appellent « {cible} » : indiquez "
+                    "l'identifiant numérique du bon job dans Gestion ▸ "
+                    "Paramètres ▸ Synchronisation ERP.")
+            job_id = int(trouves[0].job_id)
+        attente = jobs.run_now(job_id=job_id)
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(
+            f"Le job « {cible} » n'a pas pu être lancé. {droit} "
+            f"Détail : {type(exc).__name__} : {exc}") from exc
+    run_id = getattr(attente, "run_id", None)
+    if run_id is None:
+        run_id = getattr(getattr(attente, "response", None), "run_id", None)
+    if run_id is None:
+        raise RuntimeError("Le job a été lancé, mais son exécution n'a pas pu "
+                           "être identifiée : suivez-la dans Jobs & Pipelines.")
+    logger.info("Synchronisation ERP lancée (job %s, exécution %s)", job_id, run_id)
+    return int(run_id)
+
+
+def etat_sync_erp(run_id: int, jobs=None) -> dict:
+    """Où en est une exécution de la synchronisation : `termine`, `succes`,
+    `etat` (libellé), `message`, `url` (page de l'exécution)."""
+    jobs = jobs or _client_jobs()
+    run = jobs.get_run(run_id=run_id)
+    etat = getattr(run, "state", None)
+    cycle = str(getattr(getattr(etat, "life_cycle_state", None), "value",
+                        getattr(etat, "life_cycle_state", "")) or "")
+    resultat = str(getattr(getattr(etat, "result_state", None), "value",
+                           getattr(etat, "result_state", "")) or "")
+    termine = cycle in ("TERMINATED", "SKIPPED", "INTERNAL_ERROR")
+    libelles = {"PENDING": "en attente de démarrage", "QUEUED": "en file d'attente",
+                "RUNNING": "en cours", "TERMINATING": "en cours de finalisation",
+                "TERMINATED": "terminée", "SKIPPED": "ignorée (une autre "
+                "synchronisation est déjà en cours)",
+                "INTERNAL_ERROR": "en erreur interne", "BLOCKED": "bloquée",
+                "WAITING_FOR_RETRY": "en attente d'un nouvel essai"}
+    return {"termine": termine,
+            "succes": termine and cycle == "TERMINATED" and resultat == "SUCCESS",
+            "etat": libelles.get(cycle, cycle or "inconnu"),
+            "message": str(getattr(etat, "state_message", "") or ""),
+            "url": str(getattr(run, "run_page_url", "") or "")}
+

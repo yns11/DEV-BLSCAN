@@ -203,12 +203,34 @@ def test_un_lot_devient_trois_bordereaux_en_base(env):
     with pytest.raises(ValueError, match="plus à valider"):
         repository.ajouter_pages_au_bl(id_fils, cible["id_bl"], pages_fils, "x@essai")
 
+    # --- Rotation : une page redressée est enregistrée dans le BL ------------
+    import io
+
+    from PIL import Image
+    with psycopg.connect(DSN) as cx:
+        id_photo, contenu = cx.execute(
+            "SELECT id_photo, contenu FROM bl_scan.pieces_jointes_bl WHERE id_bl = %s "
+            "ORDER BY index_page LIMIT 1", (cible["id_bl"],)).fetchone()
+    avant = Image.open(io.BytesIO(bytes(contenu))).size
+    assert repository.remplacer_pages_bl(
+        cible["id_bl"], {id_photo: scan_pdf.pivoter(bytes(contenu), 90)},
+        "appro@essai") == 1
+    apres = Image.open(io.BytesIO(repository.telecharger_photo(id_photo))).size
+    assert apres == (avant[1], avant[0])                 # largeur et hauteur échangées
+    with pytest.raises(ValueError, match="n'appartient plus"):
+        repository.remplacer_pages_bl("autre-bl", {id_photo: bytes(contenu)}, "x@essai")
+    with psycopg.connect(DSN) as cx:
+        assert cx.execute("SELECT count(*) FROM bl_scan.audit_bl WHERE id_bl = %s "
+                          "AND evenement = 'ROTATION_PAGES'",
+                          (cible["id_bl"],)).fetchone() == (1,)
+
     # --- Option A : rouvrir le lot alors que des BL en sont sortis ----------
     issus = repository.bl_issus_du_lot(parent)
     assert sorted(issus["numero_bl"]) == [A, B]
     id_b = issus[issus["numero_bl"] == B]["id_bl"].iloc[0]
     # Garde-fou : un BL retouché à la main n'est jamais supprimé d'office.
-    repository.mettre_a_jour_bl(id_b, {"comment_bl": "vu au quai"}, "appro@essai")
+    repository.mettre_a_jour_bl(
+        id_b, {"date_reception": datetime.date(2026, 11, 26)}, "appro@essai")
     refus = repository.rouvrir_decoupage(parent, "appro@essai", supprimer_bl=True)
     assert "modifié par appro@essai" in refus
     with psycopg.connect(DSN) as cx:

@@ -13,7 +13,7 @@
 -- L'ordre est imposé par les clés étrangères :
 --   * pieces_jointes_bl.id_bl -> suivi_bl  (ON DELETE RESTRICT) : pages d'abord ;
 --   * suivi_bl.nom_fournisseur -> base_tiers : BL avant les tiers ;
---   * portefeuilles / pla / sites_logistiques référencent tiers et adresses.
+--   * portefeuilles / sites_logistiques référencent tiers et adresses.
 --
 -- Si une suppression échoue sur une violation de clé étrangère, c'est qu'une
 -- ligne RÉELLE référence une ligne de simulation (ex. un vrai BL saisi sur un
@@ -30,7 +30,6 @@ DELETE FROM bl_scan.notifications     WHERE event_key LIKE 'SIM-%';
 DELETE FROM bl_scan.qualite_extraction WHERE numero_bl LIKE 'SIM-%';
 DELETE FROM bl_scan.portefeuilles
   WHERE code_gestionnaire LIKE 'SIM-%' OR nom_fournisseur LIKE 'SIM-%';
-DELETE FROM bl_scan.pla               WHERE nom_fournisseur LIKE 'SIM-%';
 DELETE FROM bl_scan.sites_logistiques
   WHERE entite LIKE 'SIM-%' OR adresse LIKE 'SIM-%';
 DELETE FROM bl_scan.adresses          WHERE adresse LIKE 'SIM-%';

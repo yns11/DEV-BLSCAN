@@ -6,10 +6,12 @@ injecter_style() et réutilisés partout — une retouche de charte = une ligne.
 """
 
 import base64
+import hashlib
 import html as html_lib
 import logging
 import os
 import sys
+from pathlib import Path
 
 import streamlit as st
 import streamlit.components.v1 as components
@@ -421,101 +423,50 @@ def bouton_imprimer_tableau(df, titre: str, hauteur: int = 46) -> None:
 # =====================================================================
 # Visionneuse d'images (boîte de dialogue « Voir les images »)
 # =====================================================================
+# Composant bidirectionnel : la visionneuse signale les rotations à l'application.
+_DOSSIER_VISIONNEUSE = Path(__file__).resolve().parent / "composants" / "visionneuse"
+_composant_visionneuse = components.declare_component(
+    "bl_visionneuse", path=str(_DOSSIER_VISIONNEUSE))
+
+
 def visionneuse_images(pages: list[bytes], titre: str, hauteur: int = 620,
                        etiquettes: list[str] | None = None,
-                       avec_impression: bool = True) -> None:
-    """Visionneuse HTML autonome : zoom +/- et ajustement, rotation,
-    impression et téléchargement page par page. Tout est côté client
-    (les images sont incorporées en data URI) — donc **sans rerun Streamlit** :
-    zoomer ou pivoter ne relance pas le script, ce qui la rend utilisable
-    pendant la relecture d'un lot.
+                       avec_impression: bool = True,
+                       cle: str | None = None) -> dict[int, int]:
+    """Visionneuse de pages : zoom, ajustement à la LARGEUR ou à la HAUTEUR,
+    rotation page par page (ou de toutes les pages), impression et
+    téléchargement.
 
-    `etiquettes` remplace le libellé « Page i / n » (utile quand l'image
-    affichée est la page N d'un document plus grand). `avec_impression=False`
-    retire les actions d'impression et de téléchargement."""
-    titre_html = html_lib.escape(titre, quote=True)
-    bouton_impression = (
-        '<button class="btn" onclick="imprimer()" '
-        'title="Imprimer toutes les pages">🖨️ Imprimer</button>'
-        if avec_impression else "")
-    figures = []
-    for i, page in enumerate(pages):
-        b64 = base64.b64encode(page).decode("ascii")
-        libelle = html_lib.escape(
-            etiquettes[i] if etiquettes and i < len(etiquettes)
-            else f"Page {i + 1} / {len(pages)}")
-        telechargement = (
-            f'<a class="btn" href="data:image/jpeg;base64,{b64}" '
-            f'download="{titre_html}_page{i + 1}.jpg" '
-            'title="Télécharger cette page">⬇️</a>' if avec_impression else "")
-        figures.append(
-            f'<figure class="page">'
-            f"<figcaption><span>{libelle}</span>{telechargement}</figcaption>"
-            f'<img src="data:image/jpeg;base64,{b64}" alt="{libelle}"/>'
-            f"</figure>"
-        )
-    html = f"""
-<style>
-  * {{ box-sizing: border-box; margin: 0; font-family: 'Segoe UI', Arial, sans-serif; }}
-  .barre {{
-    display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
-    padding: 8px 10px; background: #10263C; border-radius: 10px 10px 0 0;
-  }}
-  .barre .titre {{ color: #E8EFF7; font-weight: 700; margin-right: auto; font-size: 0.95rem; }}
-  .btn {{
-    background: rgba(255,255,255,0.12); color: #E8EFF7; border: none;
-    border-radius: 8px; padding: 6px 11px; font-size: 0.95rem; cursor: pointer;
-    text-decoration: none; line-height: 1.2; font-weight: 600;
-  }}
-  .btn:hover {{ background: rgba(255,255,255,0.25); }}
-  #pct {{ color: #E8EFF7; min-width: 52px; text-align: center; font-weight: 700; }}
-  .scene {{
-    height: {hauteur - 64}px; overflow: auto; background: #263447;
-    border-radius: 0 0 10px 10px; padding: 14px; text-align: center;
-  }}
-  .page {{ margin: 0 auto 18px; display: block; }}
-  .page figcaption {{
-    display: flex; justify-content: center; gap: 10px; align-items: center;
-    color: #C9D6E4; font-size: 0.85rem; margin-bottom: 6px;
-  }}
-  .page figcaption .btn {{ padding: 3px 8px; font-size: 0.85rem; }}
-  .page img {{
-    width: var(--zoom, 100%); max-width: none; border-radius: 6px;
-    box-shadow: 0 4px 18px rgba(0,0,0,0.45); background: #fff;
-    transform: rotate(var(--rot, 0deg)); transition: transform 0.15s ease;
-  }}
-</style>
-<div class="barre">
-  <span class="titre">🖼️ {titre_html}</span>
-  <button class="btn" onclick="zoomer(-15)" title="Réduire">➖</button>
-  <span id="pct">100 %</span>
-  <button class="btn" onclick="zoomer(15)" title="Agrandir">➕</button>
-  <button class="btn" onclick="ajuster()" title="Ajuster à la largeur">🞑 Ajuster</button>
-  <button class="btn" onclick="pivoter()" title="Pivoter de 90°">🔄 Pivoter</button>
-  {bouton_impression}
-</div>
-<div class="scene" id="scene">{''.join(figures)}</div>
-<script>
-  let zoom = 100, rot = 0;
-  const scene = document.getElementById('scene');
-  function appliquer() {{
-    scene.style.setProperty('--zoom', zoom + '%');
-    scene.style.setProperty('--rot', rot + 'deg');
-    document.getElementById('pct').textContent = Math.round(zoom) + ' %';
-  }}
-  function zoomer(delta) {{ zoom = Math.min(400, Math.max(25, zoom + delta)); appliquer(); }}
-  function ajuster() {{ zoom = 100; rot = 0; appliquer(); }}
-  function pivoter() {{ rot = (rot + 90) % 360; appliquer(); }}
-  function imprimer() {{
-    const w = window.open('', '_blank');
-    const imgs = Array.from(document.querySelectorAll('.page img'))
-      .map(i => `<img src="${{i.src}}" style="width:100%;page-break-after:always;"/>`).join('');
-    w.document.write(`<html><head><title>{titre_html}</title></head><body>${{imgs}}</body></html>`);
-    w.document.close();
-    w.focus();
-    setTimeout(() => {{ w.print(); }}, 350);
-  }}
-  appliquer();
-</script>
-"""
-    components.html(html, height=hauteur, scrolling=False)
+    Tout est côté client — zoomer ou ajuster ne relance pas l'application.
+    Seule une rotation lui est signalée : la fonction renvoie
+    `{index de page: angle horaire}` pour les pages pivotées (dictionnaire vide
+    sinon), ce qui permet d'ENREGISTRER le BL dans le sens choisi
+    (`scan_pdf.appliquer_rotations`).
+
+    `etiquettes` remplace le libellé « Page i / n ». `avec_impression=False`
+    retire l'impression et le téléchargement. `cle` identifie la visionneuse
+    quand plusieurs peuvent coexister."""
+    if not pages:
+        return {}
+    # Empreinte du document : la visionneuse ne se reconstruit que s'il change,
+    # et une rotation renvoyée pour un autre document est ignorée.
+    empreinte = hashlib.sha1()
+    for page in pages:
+        empreinte.update(hashlib.sha1(page).digest())
+    jeton = empreinte.hexdigest()
+    valeur = _composant_visionneuse(
+        titre=titre, hauteur=hauteur, avec_impression=avec_impression,
+        etiquettes=list(etiquettes or []), jeton=jeton,
+        pages=[base64.b64encode(page).decode("ascii") for page in pages],
+        key=cle or f"visionneuse_{jeton}", default=None)
+    if not isinstance(valeur, dict) or valeur.get("jeton") != jeton:
+        return {}
+    rotations = {}
+    for index, angle in (valeur.get("rotations") or {}).items():
+        try:
+            index, angle = int(index), int(angle) % 360
+        except (TypeError, ValueError):
+            continue
+        if angle and 0 <= index < len(pages):
+            rotations[index] = angle
+    return rotations

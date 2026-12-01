@@ -44,7 +44,7 @@ n'existe plus — c'est le pipeline qui crée les BL.
 │ Endpoint model       │      ┌────────────────┴────────────┐
 │ serving (Claude)     │◀─────┤   App ADMINISTRATION DES BL │
 └──────────────────────┘      │  • Scans à valider          │
-                              │  • Scans reçus (pilotage)   │
+                              │  • Suivi des scans          │
                               │  • BL, avis, gestion…       │
                               └──────────┬──────────────────┘
                                          ▲ jobs quotidiens
@@ -104,13 +104,15 @@ branche `production`, puis exécuter **dans l'ordre** :
 sql/migrations/V001__baseline_scan.sql
 sql/migrations/V002__scans_multi_bl.sql
 sql/migrations/V003__parametres.sql
+sql/migrations/V004__retrait_pla.sql
 ```
 
 `V001` est la baseline consolidée du schéma. `V002` ajoute à la file de scans
 ce qu'il faut pour les **lots de plusieurs bordereaux** (§3.6). `V003` crée la
 table des **réglages** modifiables depuis l'application (§4.4) et lui donne
-les mêmes droits que la file de scans. Toutes sont **idempotentes** :
-ré-exécutables sans risque.
+les mêmes droits que la file de scans. `V004` **supprime la table `pla`**
+(protocole logistique, retiré de la solution) — c'est la seule migration
+destructive. Toutes sont **idempotentes** : ré-exécutables sans risque.
 
 > **Installation déjà en service :** exécuter seulement les migrations qui
 > manquent, **avant** de déployer le nouveau code. Sans `V002`, le job
@@ -150,7 +152,7 @@ databricks secrets list-secrets bldemat_scan
 > Notez dès maintenant la **date d'expiration** du secret (24 mois maximum côté
 > Entra ID) dans votre agenda : à l'expiration, l'ingestion s'arrête
 > silencieusement côté Graph. C'est le principal point de fragilité de la
-> chaîne — la vue **Scans reçus** affiche une alerte quand aucun scan n'est
+> chaîne — la vue **Suivi des scans** affiche une alerte quand aucun scan n'est
 > arrivé depuis plus de 8 heures.
 
 ## Étape 4 — Créer l'application
@@ -229,9 +231,9 @@ saisi à la main, qui doit posséder un rôle Postgres et des droits.
      bl_scan.pieces_jointes_bl, bl_scan.audit_bl,
      bl_scan.qualite_extraction TO "<RUN_AS>";
 
-   -- Référentiels lus par la décision (DESADV, tiers, PLA, portefeuilles).
-   GRANT SELECT ON bl_scan.base_tiers, bl_scan.base_desadv, bl_scan.pla,
-     bl_scan.quais, bl_scan.adresses, bl_scan.sites_logistiques,
+   -- Référentiels lus par la décision (avis d'expédition, tiers, portefeuilles).
+   GRANT SELECT ON bl_scan.base_tiers, bl_scan.base_desadv,
+     bl_scan.adresses, bl_scan.sites_logistiques,
      bl_scan.portefeuilles, bl_scan.gestionnaires TO "<RUN_AS>";
 
    -- Sync ERP, maintenance.
@@ -426,9 +428,7 @@ jobs pour la décision. Puis **Deploy**.
 3. **Gestion ▸ Gestionnaires** : code, nom affiché et e-mail.
 4. **Gestion ▸ Portefeuilles** : associer chaque gestionnaire à ses
    fournisseurs.
-5. **Gestion ▸ PLA** : quai par fournisseur — le pipeline s'en sert pour
-   renseigner le quai **automatiquement** (§4).
-6. Lancer une première fois `sync_referentiels_erp` : sans référentiel tiers ni
+5. Lancer une première fois `sync_referentiels_erp` : sans référentiel tiers ni
    DESADV, **aucun** scan ne pourra être créé automatiquement.
 
 ## Étape 11 — Premier essai de bout en bout
@@ -443,13 +443,13 @@ Dans cet ordre — chaque étape se vérifie avant de passer à la suivante :
    mail vers `…-reception@…` avec un PDF de BL en pièce jointe. Relancer
    `ingestion_scans`. Attendu : `{"messages": 1, "scans": 1}`, le mail passe en
    *lu* et arrive dans le dossier `Traites`.
-3. **La file.** App ▸ **Pipeline ▸ Scans reçus** : une ligne au statut `RECU`.
+3. **La file.** App ▸ **Gestion des scans ▸ Suivi des scans** : une ligne « En attente d'analyse ».
 4. **L'analyse.** Lancer `traitement_scans` à la main. Le log indique soit
    `BL … créé automatiquement (confiance desadv)`, soit `en validation
    humaine : <motif>`.
-5. **La décision.** Selon le cas : le BL apparaît dans **Achat ▸ BL réception**
-   (origine `SCAN_AUTO`), **ou** le scan apparaît dans **Achat ▸ Scans à
-   valider (achat)**.
+5. **La décision.** Selon le cas : le BL apparaît dans **Recherche de BL ▸
+   Bordereaux de livraison** (créé par « Automatique »), **ou** le scan
+   apparaît dans **Gestion des scans ▸ Scans à valider**.
 6. **La validation.** Prendre le scan en charge, vérifier que les champs sont
    pré-remplis, valider. Le BL est créé avec l'origine `SCAN_VALIDE`.
 
@@ -587,12 +587,12 @@ Un code tiers est bien plus robuste qu'une raison sociale — peu de caractères
 format contraint — mais ne prouve rien sur le numéro. D'où le garde-fou
 `BL_SCAN_AUTO_SANS_DESADV`, **désactivé par défaut** : activez-le seulement
 après avoir mesuré, sur vos propres scans, le taux de créations correctes de la
-voie `code` (la vue Scans reçus et la table `qualite_extraction` donnent la
+voie `code` (la vue Suivi des scans et la table `qualite_extraction` donnent la
 matière).
 
 Toute la règle est dans `shared/bl_core/decision.py`. Ce module ne fait **aucun
 accès base ni appel réseau** : les dépendances (recherche DESADV, disponibilité
-du numéro, quai PLA) sont **injectées**, ce qui le rend testable de bout en bout
+du numéro) sont **injectées**, ce qui le rend testable de bout en bout
 — et testé.
 
 ## 3.4 Champs déduits automatiquement
@@ -605,9 +605,6 @@ Un BL créé par le pipeline a **tous** ses champs, sans intervention :
 | `nom_fournisseur` / client | **DESADV** si trouvé, sinon rapprochement au référentiel |
 | `type_operation` | l'**alias destinataire** du mail (`reception` → RECEPTION, `expedition` → EXPEDITION) |
 | `date_reception` | date lue sur le BL ; à défaut, **date d'arrivée du mail** |
-| `plage_horaire` | **heure d'arrivée du mail** — le réceptionniste scanne au moment de la réception, c'est un bien meilleur estimateur qu'une valeur par défaut |
-| `quai_reception` | **PLA du tiers** (Gestion ▸ PLA), sinon quai par défaut |
-| `comment_bl` | commentaire lu sur le BL |
 | `origine` | `SCAN_AUTO` |
 | `saisie_par` | `pipeline:scan` |
 | pages | images rasterisées du PDF, une par page |
@@ -695,17 +692,40 @@ pages du BL.
 
 # 4. Les écrans de l'application
 
-## 4.1 Scans à valider (achat / vente)
+Le menu suit le travail, en trois parties :
 
-Le cœur de la validation contrôlée. Deux vues distinctes, une par sens et par
-rôle :
+| Partie | Vues |
+|---|---|
+| **Gestion des scans** | Suivi des scans · Scans à valider |
+| **Recherche de BL** | Bordereaux de livraison · Avis d'expédition · Rapprochement BL / avis |
+| **Administration** | Gestion et paramètres |
 
-| Vue | Objet | Rôles |
-|---|---|---|
-| **Achat ▸ Scans à valider (achat)** | réceptions | APPROS, ADMIN_METIER |
-| **Vente ▸ Scans à valider (vente)** | expéditions | ADV, ADMIN_METIER |
+**Achat et vente partagent les mêmes vues.** Le sens est une **colonne** et un
+**filtre** ; les grilles et les filtres parlent de **« Tiers »** (fournisseur
+ou client selon le sens). Les deux boîtes de scan restent distinctes, de même
+que les onglets Fournisseurs et Clients de la gestion. Les **droits restent
+attachés au sens** : chacun ne voit, dans une vue, que les sens que son rôle
+lui ouvre, et ne modifie que ceux où il en a le droit (§5).
 
-Sur ces deux vues, le fil d'Ariane cède la place à un titre compact : la hauteur
+**Visionneuse de pages.** Partout où des pages s'affichent : zoom, ajustement à
+la **largeur** ou à la **hauteur** de la fenêtre, rotation d'une page ou de
+toutes. La rotation est **enregistrée avec le BL** : à la validation d'un scan,
+le BL est créé avec les pages dans le sens choisi ; sur un BL existant
+(« Voir les pages »), un bouton « Enregistrer l'orientation des pages »
+apparaît dès qu'une page est pivotée (`ROTATION_PAGES` dans l'historique).
+Sur un scan consulté depuis le suivi, ou sur l'écran de découpage d'un lot, la
+rotation n'est qu'un confort d'affichage.
+
+## 4.1 Scans à valider
+
+Le cœur de la validation contrôlée. **Une seule vue** pour l'achat et la
+vente : le sens est une colonne et un filtre. Chacun n'y voit que les scans de
+son sens — APPROS l'achat, ADV la vente, ADMIN_METIER les deux.
+
+Le formulaire tient en trois champs : **numéro du BL, date, tiers**. Les BL ne
+portent plus de plage horaire, de quai ni de commentaire.
+
+Sur cette vue, le fil d'Ariane cède la place à un titre compact : la hauteur
 d'écran gagnée va à l'image, qui occupe **70 %** de la largeur utile.
 
 **File d'attente.** Une grille de ce qui attend un gestionnaire : les
@@ -783,7 +803,7 @@ BL — l'écran propose **« ➕ Ajouter ces pages au BL »** : les pages rejoig
 le BL existant, à la suite, et le scan est clos (`AJOUT_PAGES` dans
 l'historique).
 
-## 4.2 Pipeline ▸ Suivi des scans
+## 4.2 Suivi des scans
 
 Tout ce qui est arrivé du copieur et ce que chaque scan est devenu, accessible
 en lecture à tous les rôles métier :
@@ -798,6 +818,20 @@ en lecture à tous les rôles métier :
   sont arrivées, PDF d'origine), **« ➡️ Aller le traiter »** s'il attend une
   validation, **« ✂️ Revoir le découpage »** pour un lot découpé,
   **« 🔁 Remettre dans la file »** pour un scan en erreur ou écarté.
+
+**Actualiser les avis d'expédition.** Un troisième bouton, **« 🔄 Actualiser
+les avis d'expédition »** (repris dans la vue Avis d'expédition sous le nom
+« Actualiser depuis l'ERP »), relance la synchronisation des tiers et des avis,
+achat et vente. La synchronisation lit l'ERP avec Spark : l'application ne
+l'exécute pas, elle **déclenche le job** `sync_referentiels_erp` et suit son
+exécution (quelques minutes). Deux conditions :
+
+- le service principal de l'application a le droit **Can manage run** sur ce
+  job (page du job ▸ *Permissions*) ;
+- le job porte le nom indiqué dans Paramètres ▸ Synchronisation ERP
+  (`sync_referentiels_erp` par défaut ; un identifiant numérique est accepté).
+
+Sans ce droit, le bouton l'explique et rien d'autre n'est affecté.
 
 **Lancer le pipeline maintenant.** Les administrateurs métier — et les
 personnes citées dans `BL_PIPELINE_OPERATEURS` — disposent de deux boutons :
@@ -828,7 +862,7 @@ qu'un scan.
 ## 4.4 Gestion et paramètres
 
 Une seule vue, à onglets : Fournisseurs, Clients, Gestionnaires, Portefeuilles,
-Quais, Adresses, Sites logistiques, PLA, Rôles, Qualité IA et **Paramètres**.
+Adresses, Sites logistiques, Rôles, Qualité IA et **Paramètres**.
 Réservée aux administrateurs métier.
 
 L'onglet **Paramètres** règle, pour l'application **et** pour les jobs :
@@ -851,8 +885,13 @@ valeur par défaut retire le réglage. Nécessite la migration `V003`.
 
 Le **tableau de bord**, les **rapports d'activité** (et leur job), les
 **notifications Teams** et l'**état EDI OK / NOK** des BL et des avis
-d'expédition ne font plus partie de la solution. Les colonnes et tables
-correspondantes restent en base, inutilisées : aucune migration destructive.
+d'expédition ne font plus partie de la solution. Il en va de même de la
+**plage horaire**, du **quai** et du **commentaire** des BL, et du
+**protocole logistique (PLA)**, qui ne servait qu'à proposer un quai.
+
+Les colonnes correspondantes restent en base, inutilisées (les BL existants
+gardent leurs valeurs). Seule exception : la table `pla` est **supprimée** par
+la migration `V004__retrait_pla.sql`.
 
 **Les filtres sont persistants** : chaque vue retrouve ses derniers filtres en
 changeant de vue, en rechargeant la page ou en se reconnectant (ils sont
@@ -868,9 +907,9 @@ de BL, donc plus de brouillon en cours de saisie.
 
 | Rôle | Droits |
 |---|---|
-| **APPROS** | **Scans à valider (achat)** en modification ; BL réception (modification) ; DESADV achat, Rapprochement achat, Suivi des scans (lecture) |
-| **ADV** | **Scans à valider (vente)** en modification ; BL expédition (modification) ; DESADV vente, Rapprochement vente, Suivi des scans (lecture) |
-| **FINANCE** | BL, rapprochements et Suivi des scans (lecture) |
+| **APPROS** | Sur l'**achat** : Scans à valider et Bordereaux de livraison en modification ; Avis d'expédition, Rapprochement et Suivi des scans en lecture |
+| **ADV** | Sur la **vente** : mêmes droits |
+| **FINANCE** | Bordereaux de livraison, Rapprochement et Suivi des scans, achat et vente, en lecture |
 | **ADMIN_METIER** | Toutes les vues, y compris Gestion et paramètres, le dépôt manuel et le **lancement du pipeline** |
 
 - Les vues sans droit sont **masquées** ; en lecture seule, les actions
@@ -891,7 +930,7 @@ de BL, donc plus de brouillon en cours de saisie.
 
 | Situation | Où regarder / que faire |
 |---|---|
-| **Plus aucun scan n'arrive** | Vue **Scans reçus** ▸ « Dernier scan ». Dans l'ordre : (1) le client secret Entra ID a-t-il expiré ? (2) une règle de boîte détourne-t-elle les mails ? (3) le copieur envoie-t-il toujours au bon alias ? (4) le job `ingestion_scans` est-il en échec (log = message explicite) ? |
+| **Plus aucun scan n'arrive** | Vue **Suivi des scans** ▸ « Dernier scan ». Dans l'ordre : (1) le client secret Entra ID a-t-il expiré ? (2) une règle de boîte détourne-t-elle les mails ? (3) le copieur envoie-t-il toujours au bon alias ? (4) le job `ingestion_scans` est-il en échec (log = message explicite) ? |
 | Un scan reste en `RECU` | Le job `traitement_scans` ne tourne pas, ou son *Run as* n'a pas les droits. Voir son log. |
 | Un scan est en `ERREUR` | Le log de `traitement_scans` porte l'exception. Causes fréquentes : endpoint de modèle indisponible, PDF corrompu, GRANT manquant. Corriger puis remettre le statut à `RECU` (`UPDATE bl_scan.scans_recus SET statut='RECU' WHERE id=…`). |
 | Un scan reste en `EN_ANALYSE` | Job tué en cours de route. La **maintenance** le repasse en `RECU` automatiquement. |
@@ -965,8 +1004,10 @@ shared/bl_core/          code partagé (source de vérité)
   parametres.py          réglages enregistrés en base, appliqués à la configuration
   cache.py               mémoïsation (Streamlit dans l'app, lru_cache en job)
   pdf_bl.py, ui.py, validation.py, identity.py
+  composants/visionneuse/  visionneuse de pages (composant Streamlit, HTML seul)
 src/app_administration/  app + copie de bl_core + app.yaml + requirements.txt
-sql/migrations/          V001 (baseline), V002 (lots multi-BL), V003 (réglages)
+sql/migrations/          V001 (baseline), V002 (lots multi-BL), V003 (réglages),
+                         V004 (retrait du PLA)
 sql/simulation/          suppression du jeu de données de simulation
 jobs/                    ingestion, traitement, sync ERP, maintenance,
                          simulation + README + parametres_locaux.exemple.json

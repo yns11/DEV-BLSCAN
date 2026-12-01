@@ -46,7 +46,6 @@ class Depot:
     STATUT_SCAN_ERREUR = "ERREUR"
     SENS_VENTE, TYPE_EXPEDITION, TYPE_RECEPTION = "VENTE", "EXPEDITION", "RECEPTION"
     TIERS_CLIENT, TIERS_FOURNISSEUR = "CLIENT", "FOURNISSEUR"
-    QUAI_DEFAUT, PLAGES_HORAIRES = "B15", PLAGES
 
     def __init__(self, desadv=None, file=None):
         self.desadv = desadv or {}
@@ -67,9 +66,6 @@ class Depot:
 
     def numero_bl_disponible(self, numero, type_operation):
         return True
-
-    def quai_pla(self, tiers):
-        return None
 
     def libelle_statut(self, statut):
         return "OK"
@@ -114,14 +110,14 @@ def modules(job, depot, lot, lu=None, modele_actif=True):
                         and lot[p].get("numero_bl")), {})
         return {"numero_bl": (lu or {}).get("numero_bl", premier.get("numero_bl", "")),
                 "code_tiers": "", "tiers": "", "adresse": "", "statut": "",
-                "date": "", "commentaire": ""}
+                "date": ""}
 
     extraction = types.SimpleNamespace(
         ficher_page=ficher_page, extraire_infos_bl=extraire_infos_bl,
         endpoint_configure=lambda: "endpoint" if modele_actif else None,
         Referentiel=lambda **k: None,
         CHAMPS_ATTENDUS=["numero_bl", "code_tiers", "tiers", "adresse", "statut",
-                         "date", "commentaire"],
+                         "date"],
         rapprocher_tiers=lambda code, nom, connus: (None, ""),
         statut_est_nok=lambda statut: False)
     # decision appelle extraction.rapprocher_tiers / statut_est_nok du vrai

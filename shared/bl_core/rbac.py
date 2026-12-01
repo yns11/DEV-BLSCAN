@@ -32,30 +32,41 @@ ROLES = [ROLE_LOG, ROLE_APPROS, ROLE_ADV, ROLE_FINANCE, ROLE_ADMIN]
 AUCUN, LECTURE, MODIFICATION = "aucun", "lecture", "modification"
 _ORDRE = {AUCUN: 0, LECTURE: 1, MODIFICATION: 2}
 
-# --- App Administration : niveau par vue et par rôle (matrice RBAC). ---
+# --- Matrice des droits : niveau par vue, par SENS et par rôle. -------------
+# Les vues ne sont plus séparées en achat et vente : chacune affiche les deux
+# sens. Les droits, eux, restent attachés au sens — un approvisionneur agit sur
+# l'achat, l'ADV sur la vente. Une vue montre donc à chacun les sens qu'il peut
+# lire, et n'autorise la modification que sur ceux où il en a le droit.
+ACHAT, VENTE = "ACHAT", "VENTE"
+SENS = (ACHAT, VENTE)
+
+VUE_SUIVI = "Suivi des scans"
+VUE_VALIDATION = "Scans à valider"
+VUE_BL = "Bordereaux de livraison"
+VUE_AVIS = "Avis d'expédition"
+VUE_RAPPROCHEMENT = "Rapprochement BL / avis"
+VUE_GESTION = "Gestion"
+
+_TOUT_ADMIN = {ROLE_ADMIN: MODIFICATION}
 VUES_ADMINISTRATION = {
-    "BL réception": {ROLE_APPROS: MODIFICATION, ROLE_FINANCE: LECTURE,
-                     ROLE_ADMIN: MODIFICATION},
-    "DESADV achat": {ROLE_APPROS: LECTURE, ROLE_ADMIN: MODIFICATION},
-    "Rapprochement achat": {ROLE_APPROS: LECTURE, ROLE_FINANCE: LECTURE,
-                            ROLE_ADMIN: MODIFICATION},
-    "BL expédition": {ROLE_ADV: MODIFICATION, ROLE_FINANCE: LECTURE,
-                      ROLE_ADMIN: MODIFICATION},
-    "DESADV vente": {ROLE_ADV: LECTURE, ROLE_ADMIN: MODIFICATION},
-    "Rapprochement vente": {ROLE_ADV: LECTURE, ROLE_FINANCE: LECTURE,
-                            ROLE_ADMIN: MODIFICATION},
-    # Validation des scans que le pipeline n'a pas pu rapprocher :
-    # APPROS côté achat, ADV côté vente. Créer un BL depuis un scan est une
-    # écriture, d'où MODIFICATION.
-    "Scans à valider (achat)": {ROLE_APPROS: MODIFICATION, ROLE_ADMIN: MODIFICATION},
-    "Scans à valider (vente)": {ROLE_ADV: MODIFICATION, ROLE_ADMIN: MODIFICATION},
-    # Journal du pipeline : lecture pour les métiers, dépôt manuel de secours
-    # réservé aux administrateurs.
-    "Scans reçus": {ROLE_APPROS: LECTURE, ROLE_ADV: LECTURE,
-                    ROLE_FINANCE: LECTURE, ROLE_ADMIN: MODIFICATION},
+    # Validation des scans que le pipeline n'a pas pu rapprocher. Créer un BL
+    # depuis un scan est une écriture, d'où MODIFICATION.
+    VUE_VALIDATION: {ACHAT: {ROLE_APPROS: MODIFICATION, **_TOUT_ADMIN},
+                     VENTE: {ROLE_ADV: MODIFICATION, **_TOUT_ADMIN}},
+    VUE_BL: {ACHAT: {ROLE_APPROS: MODIFICATION, ROLE_FINANCE: LECTURE, **_TOUT_ADMIN},
+             VENTE: {ROLE_ADV: MODIFICATION, ROLE_FINANCE: LECTURE, **_TOUT_ADMIN}},
+    VUE_AVIS: {ACHAT: {ROLE_APPROS: LECTURE, **_TOUT_ADMIN},
+               VENTE: {ROLE_ADV: LECTURE, **_TOUT_ADMIN}},
+    VUE_RAPPROCHEMENT: {
+        ACHAT: {ROLE_APPROS: LECTURE, ROLE_FINANCE: LECTURE, **_TOUT_ADMIN},
+        VENTE: {ROLE_ADV: LECTURE, ROLE_FINANCE: LECTURE, **_TOUT_ADMIN}},
+    # Journal du pipeline : lecture pour les métiers, sur leur sens ; dépôt
+    # manuel de secours réservé aux administrateurs.
+    VUE_SUIVI: {ACHAT: {ROLE_APPROS: LECTURE, ROLE_FINANCE: LECTURE, **_TOUT_ADMIN},
+                VENTE: {ROLE_ADV: LECTURE, ROLE_FINANCE: LECTURE, **_TOUT_ADMIN}},
     # Référentiels, rôles, qualité de la lecture et paramètres : une seule vue
     # à onglets, réservée aux administrateurs métier.
-    "Gestion": {ROLE_ADMIN: MODIFICATION},
+    VUE_GESTION: {ACHAT: dict(_TOUT_ADMIN), VENTE: dict(_TOUT_ADMIN)},
 }
 
 
@@ -88,17 +99,32 @@ def contexte_rbac(utilisateur: str) -> dict:
         }
 
 
-def niveau_vue(vue: str, ctx: dict) -> str:
-    """Niveau d'accès de l'utilisateur sur une vue de l'app Administration."""
+def niveau_sens(vue: str, sens: str, ctx: dict) -> str:
+    """Niveau d'accès de l'utilisateur sur une vue, pour un sens donné."""
     if not ctx["actif"]:
         return MODIFICATION
-    droits = VUES_ADMINISTRATION.get(vue, {})
+    droits = VUES_ADMINISTRATION.get(vue, {}).get(sens, {})
     niveaux = [droits.get(r, AUCUN) for r in ctx["roles"]] or [AUCUN]
     return max(niveaux, key=_ORDRE.get)
 
 
-def exiger_vue(vue: str, ctx: dict, niveau: str = LECTURE) -> None:
-    """Garde serveur réutilisable avant une action sensible."""
-    obtenu = niveau_vue(vue, ctx)
+def niveau_vue(vue: str, ctx: dict) -> str:
+    """Niveau d'accès sur une vue, tous sens confondus (le plus élevé)."""
+    return max((niveau_sens(vue, sens, ctx) for sens in SENS), key=_ORDRE.get)
+
+
+def sens_autorises(vue: str, ctx: dict, niveau: str = LECTURE) -> list[str]:
+    """Les sens (ACHAT, VENTE) sur lesquels l'utilisateur a au moins `niveau`
+    dans cette vue."""
+    return [sens for sens in SENS
+            if _ORDRE[niveau_sens(vue, sens, ctx)] >= _ORDRE[niveau]]
+
+
+def exiger_vue(vue: str, ctx: dict, niveau: str = LECTURE,
+               sens: str | None = None) -> None:
+    """Garde serveur réutilisable avant une action sensible. Avec `sens`, le
+    droit est exigé sur ce sens précisément."""
+    obtenu = niveau_sens(vue, sens, ctx) if sens else niveau_vue(vue, ctx)
     if _ORDRE[obtenu] < _ORDRE[niveau]:
-        raise PermissionError(f"Accès {niveau} refusé pour la vue « {vue} ».")
+        raise PermissionError(f"Accès {niveau} refusé pour la vue « {vue} »"
+                              + (f" ({sens.lower()})." if sens else "."))

@@ -210,18 +210,19 @@ def json_metrics(**values) -> str:
 # un, très loin de leur cause. Ce contrôle transforme ce cas en UNE erreur
 # explicite au démarrage, avant tout traitement.
 SYMBOLES_REQUIS = {
-    "decision": ("decider", "sens_du_destinataire", "plage_horaire_de"),
+    "decision": ("decider", "sens_du_destinataire"),
     "extraction": ("Referentiel", "extraire_infos_bl", "CHAMPS_ATTENDUS",
                    "rapprocher_tiers", "endpoint_configure",
                    "ficher_page"),
     "graph_mail": ("BoiteMail", "ErreurGraph"),
     "parametres": ("appliquer", "amorcer_depuis_environnement"),
     "pipeline": ("relever_boite", "analyser_la_file", "traiter_un_scan"),
+    "scan_pdf": ("rasteriser", "compter_pages", "extraire_pages", "est_blanche",
+                 "appliquer_rotations"),
     "repository": ("enregistrer_scan", "prendre_scans_a_analyser",
                    "cloturer_scan", "creer_bl_depuis_scan",
                    "creer_segments", "enregistrer_decoupage",
                    "verifier_schema_multi_bl"),
-    "scan_pdf": ("rasteriser", "compter_pages", "extraire_pages", "est_blanche"),
     "segmentation": ("ficher_lot", "decouper", "charges_segments",
                      "pages_a_analyser"),
 }

@@ -56,7 +56,7 @@ PARAMETRES = [
     ("pg_schema", "bl_scan"),
     ("lakebase_endpoint", ""),
     ("pg_user", ""),
-    ("sales_desadv_enabled", "false"),
+    ("sales_desadv_enabled", "true"),
 ]
 
 

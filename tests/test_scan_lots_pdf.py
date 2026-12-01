@@ -134,3 +134,55 @@ def test_poussieres_et_transparence_ne_font_pas_une_page_ecrite():
         page.paste(195, (150, y, 1050, y + 8))
     page.paste(20, (0, 0, 40, 1754))                      # reliure
     assert scan_pdf.est_blanche(_jpeg(page)) is True
+
+
+# ---------------------------------------------------------------------------
+# Rotation : une page redressée dans la visionneuse est enregistrée ainsi
+# ---------------------------------------------------------------------------
+def _page_paysage():
+    import io
+
+    from PIL import Image
+    image = Image.new("RGB", (300, 100), "white")
+    for x in range(40):                       # repère noir en haut à gauche
+        for y in range(20):
+            image.putpixel((x, y), (0, 0, 0))
+    sortie = io.BytesIO()
+    image.save(sortie, format="JPEG", quality=95)
+    return sortie.getvalue()
+
+
+def _dimensions(octets):
+    import io
+
+    from PIL import Image
+    with Image.open(io.BytesIO(octets)) as image:
+        return image.size, image.convert("L")
+
+
+def test_pivoter_une_page_dans_le_sens_horaire():
+    from bl_core import scan_pdf
+    page = _page_paysage()
+    assert scan_pdf.pivoter(page, 0) is page                 # aucun réencodage inutile
+    (largeur, hauteur), tournee = _dimensions(scan_pdf.pivoter(page, 90))
+    assert (largeur, hauteur) == (100, 300)
+    # Sens horaire : le repère du coin haut-gauche passe en haut à droite.
+    assert tournee.getpixel((90, 10)) < 80 and tournee.getpixel((10, 10)) > 180
+    (largeur, hauteur), demi = _dimensions(scan_pdf.pivoter(page, 180))
+    assert (largeur, hauteur) == (300, 100)
+    assert demi.getpixel((290, 90)) < 80 and demi.getpixel((10, 10)) > 180
+    assert _dimensions(scan_pdf.pivoter(page, 270))[0] == (100, 300)
+    assert _dimensions(scan_pdf.pivoter(page, 450))[0] == (100, 300)   # 450° ≡ 90°
+    with pytest.raises(ValueError):
+        scan_pdf.pivoter(page, 45)
+
+
+def test_seules_les_pages_pivotees_sont_modifiees():
+    """`rotations` vient de la visionneuse : {index de page: angle}."""
+    from bl_core import scan_pdf
+    pages = [_page_paysage(), _page_paysage(), _page_paysage()]
+    resultat = scan_pdf.appliquer_rotations(pages, {"1": 90, 2: 0})
+    assert resultat[0] is pages[0] and resultat[2] is pages[2]
+    assert _dimensions(resultat[1])[0] == (100, 300)
+    assert scan_pdf.appliquer_rotations(pages, None) == pages
+    assert scan_pdf.appliquer_rotations(pages, {}) == pages

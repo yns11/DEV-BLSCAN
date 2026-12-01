@@ -29,10 +29,7 @@ logger = logging.getLogger("bl.extraction")
 endpoint_configure = llm.endpoint_configure
 
 # Champs que le modèle doit renvoyer (toujours des chaînes, vides si absents).
-# Le quai n'est PAS détecté par l'IA : il vient du protocole logistique (PLA)
-# du tiers, avec un quai par défaut sinon.
-CHAMPS_ATTENDUS = ["numero_bl", "code_tiers", "tiers", "adresse", "date",
-                   "commentaire"]
+CHAMPS_ATTENDUS = ["numero_bl", "code_tiers", "tiers", "adresse", "date"]
 
 # Nombre max de lignes de référentiel injectées dans le contexte (coût tokens).
 MAX_CONTEXTE = 400
@@ -97,8 +94,7 @@ def _prompt(tiers_libelle: str, contexte: Optional[dict] = None) -> str:
         "apparaît ;\n"
         f'- "adresse" : l\'adresse du site du {t} si elle figure, sinon "" ;\n'
         '- "date" : UNIQUEMENT si une date de réception/livraison est écrite À LA '
-        'MAIN, au format AAAA-MM-JJ ; ignore les dates imprimées ; sinon "" ;\n'
-        '- "commentaire" : une autre mention manuscrite pertinente, sinon "".\n'
+        'MAIN, au format AAAA-MM-JJ ; ignore les dates imprimées ; sinon "".\n'
         "Si une information est absente ou illisible, mets une chaîne vide."
     )
     return base + _bloc_contexte(contexte, t)
@@ -227,16 +223,11 @@ def ficher_page(image: bytes, client=None) -> dict:
 def _fusionner_infos(results: list[dict]) -> dict:
     """Fusion déterministe des lots, sans inventer de valeur."""
     merged = {field: "" for field in CHAMPS_ATTENDUS}
-    comments = []
     for result in results:
         for field in CHAMPS_ATTENDUS:
             value = str(result.get(field, "") or "").strip()
-            if field == "commentaire":
-                if value and value not in comments:
-                    comments.append(value)
-            elif value and not merged[field]:
+            if value and not merged[field]:
                 merged[field] = value
-    merged["commentaire"] = " | ".join(comments)
     return merged
 
 

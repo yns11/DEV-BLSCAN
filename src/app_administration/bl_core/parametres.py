@@ -34,6 +34,7 @@ GROUPE_RAPPROCHEMENT = "Rapprochement BL / avis d'expédition"
 GROUPE_DECOUPAGE = "Scans de plusieurs bordereaux"
 GROUPE_PIPELINE = "Relève et analyse des scans"
 GROUPE_BOITE = "Connexion à la boîte de scan"
+GROUPE_SYNC = "Synchronisation ERP"
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,13 @@ DEFINITIONS: list[Parametre] = [
     Parametre("boite.secret_cle", "BL_SECRET_CLE_CLIENT",
               "Clé du secret de l'application Entra", TEXTE, GROUPE_BOITE,
               "graph_client_secret", technique=True),
+    # --- Synchronisation ERP (technique) -----------------------------------
+    Parametre("sync.job", "BL_SYNC_JOB",
+              "Job de synchronisation ERP (nom ou identifiant)", TEXTE,
+              GROUPE_SYNC, "sync_referentiels_erp", technique=True,
+              aide="Le job lancé par « Actualiser les avis d'expédition ». Le "
+                   "service principal de l'application doit avoir le droit "
+                   "« Can manage run » sur ce job."),
 ]
 PAR_CLE = {p.cle: p for p in DEFINITIONS}
 

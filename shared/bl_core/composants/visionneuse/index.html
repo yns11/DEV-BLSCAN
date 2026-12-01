@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+<meta charset="utf-8"/>
+<!--
+  Visionneuse de pages — composant Streamlit bidirectionnel, sans dépendance.
+
+  Tout se passe dans le navigateur (zoom, ajustement, rotation) : aucune
+  interaction ne relance l'application, sauf une ROTATION, qui lui est
+  signalée pour qu'elle puisse enregistrer le BL dans le sens choisi.
+
+  Protocole Streamlit, implémenté à la main (pas de bibliothèque à charger) :
+    -> streamlit:componentReady   au chargement
+    <- streamlit:render           arguments envoyés par l'application
+    -> streamlit:setFrameHeight   hauteur du cadre
+    -> streamlit:setComponentValue  { jeton, rotations: { index: angle } }
+-->
+<style>
+  * { box-sizing: border-box; margin: 0; font-family: 'Segoe UI', Arial, sans-serif; }
+  html, body { height: 100%; overflow: hidden; background: transparent; }
+  .barre {
+    display: flex; gap: 6px; align-items: center; flex-wrap: wrap;
+    padding: 8px 10px; background: #10263C; border-radius: 10px 10px 0 0;
+  }
+  .barre .titre {
+    color: #E8EFF7; font-weight: 700; margin-right: auto; font-size: 0.95rem;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 40%;
+  }
+  .btn {
+    background: rgba(255,255,255,0.12); color: #E8EFF7; border: none;
+    border-radius: 8px; padding: 6px 11px; font-size: 0.9rem; cursor: pointer;
+    text-decoration: none; line-height: 1.2; font-weight: 600; white-space: nowrap;
+  }
+  .btn:hover { background: rgba(255,255,255,0.25); }
+  .btn.actif { background: #43B02A; color: #fff; }
+  #pct { color: #E8EFF7; min-width: 52px; text-align: center; font-weight: 700; }
+  .scene {
+    overflow: auto; background: #263447; border-radius: 0 0 10px 10px;
+    padding: 14px; text-align: center;
+  }
+  .page { margin: 0 auto 18px; display: block; }
+  .page figcaption {
+    display: flex; justify-content: center; gap: 8px; align-items: center;
+    color: #C9D6E4; font-size: 0.85rem; margin-bottom: 6px; flex-wrap: wrap;
+  }
+  .page figcaption .btn { padding: 3px 8px; font-size: 0.82rem; }
+  .page figcaption .tournee { color: #9BE28A; font-weight: 700; }
+  .cadre { position: relative; margin: 0 auto; }
+  .cadre img {
+    position: absolute; top: 50%; left: 50%; max-width: none;
+    border-radius: 6px; box-shadow: 0 4px 18px rgba(0,0,0,0.45); background: #fff;
+    transform-origin: center center;
+  }
+</style>
+</head>
+<body>
+<div class="barre">
+  <span class="titre" id="titre"></span>
+  <button class="btn" id="moins" title="Réduire">➖</button>
+  <span id="pct">100 %</span>
+  <button class="btn" id="plus" title="Agrandir">➕</button>
+  <button class="btn" id="largeur" title="La page occupe toute la largeur">↔ Largeur</button>
+  <button class="btn" id="hauteur" title="La page entière tient dans la hauteur">↕ Hauteur</button>
+  <button class="btn" id="tout" title="Pivoter toutes les pages de 90°">↻ Tout pivoter</button>
+  <button class="btn" id="imprimer" title="Imprimer toutes les pages" style="display:none">🖨️ Imprimer</button>
+</div>
+<div class="scene" id="scene"></div>
+<script>
+  const scene = document.getElementById('scene');
+  let jeton = null, mode = 'largeur', zoom = 100, rotations = {}, titre = '';
+  let images = [], envoi = null;
+
+  function envoyer(type, donnees) {
+    window.parent.postMessage(Object.assign({ isStreamlitMessage: true, type: type }, donnees || {}), '*');
+  }
+
+  // Dimensionne chaque page selon le mode d'ajustement, le zoom et sa rotation.
+  function disposer() {
+    const largeurUtile = scene.clientWidth - 28;
+    const hauteurUtile = scene.clientHeight - 28 - 30;   // 30 : légende de la page
+    images.forEach(function (img, index) {
+      const angle = rotations[index] || 0;
+      if (!img.naturalWidth) { return; }
+      const couchee = angle % 180 !== 0;
+      const l = couchee ? img.naturalHeight : img.naturalWidth;
+      const h = couchee ? img.naturalWidth : img.naturalHeight;
+      let largeur, hauteur;
+      if (mode === 'hauteur') {
+        hauteur = Math.max(60, hauteurUtile) * zoom / 100;
+        largeur = hauteur * l / h;
+      } else {
+        largeur = Math.max(60, largeurUtile) * zoom / 100;
+        hauteur = largeur * h / l;
+      }
+      const cadre = img.parentElement;
+      cadre.style.width = largeur + 'px';
+      cadre.style.height = hauteur + 'px';
+      img.style.width = (couchee ? hauteur : largeur) + 'px';
+      img.style.height = (couchee ? largeur : hauteur) + 'px';
+      img.style.transform = 'translate(-50%, -50%) rotate(' + angle + 'deg)';
+      const marque = cadre.parentElement.querySelector('.tournee');
+      marque.textContent = angle ? '↻ ' + angle + '°' : '';
+    });
+    document.getElementById('pct').textContent = Math.round(zoom) + ' %';
+    document.getElementById('largeur').classList.toggle('actif', mode === 'largeur' && zoom === 100);
+    document.getElementById('hauteur').classList.toggle('actif', mode === 'hauteur' && zoom === 100);
+  }
+
+  // La rotation est signalée à l'application, après une courte pause : trois
+  // clics rapprochés ne déclenchent qu'un seul aller-retour.
+  function signaler() {
+    clearTimeout(envoi);
+    envoi = setTimeout(function () {
+      const utiles = {};
+      Object.keys(rotations).forEach(function (cle) {
+        if (rotations[cle] % 360) { utiles[cle] = rotations[cle] % 360; }
+      });
+      envoyer('streamlit:setComponentValue', { value: { jeton: jeton, rotations: utiles }, dataType: 'json' });
+    }, 450);
+  }
+
+  function pivoter(index) {
+    rotations[index] = ((rotations[index] || 0) + 90) % 360;
+    disposer(); signaler();
+  }
+
+  function construire(args) {
+    jeton = args.jeton; titre = args.titre || ''; rotations = {}; mode = 'largeur'; zoom = 100;
+    document.getElementById('titre').textContent = '🖼️ ' + titre;
+    document.getElementById('imprimer').style.display = args.avec_impression ? '' : 'none';
+    scene.innerHTML = ''; images = [];
+    (args.pages || []).forEach(function (donnees, index) {
+      const figure = document.createElement('figure'); figure.className = 'page';
+      const legende = document.createElement('figcaption');
+      const libelle = document.createElement('span');
+      libelle.textContent = (args.etiquettes && args.etiquettes[index]) || ('Page ' + (index + 1) + ' / ' + args.pages.length);
+      const marque = document.createElement('span'); marque.className = 'tournee';
+      const bouton = document.createElement('button'); bouton.className = 'btn';
+      bouton.textContent = '↻ Pivoter'; bouton.title = 'Pivoter cette page de 90°';
+      bouton.addEventListener('click', function () { pivoter(index); });
+      legende.appendChild(libelle); legende.appendChild(marque); legende.appendChild(bouton);
+      if (args.avec_impression) {
+        const lien = document.createElement('a'); lien.className = 'btn';
+        lien.href = 'data:image/jpeg;base64,' + donnees;
+        lien.download = titre.replace(/[^\w\-]+/g, '_') + '_page' + (index + 1) + '.jpg';
+        lien.title = 'Télécharger cette page'; lien.textContent = '⬇️';
+        legende.appendChild(lien);
+      }
+      const cadre = document.createElement('div'); cadre.className = 'cadre';
+      const img = document.createElement('img');
+      img.alt = libelle.textContent;
+      img.addEventListener('load', disposer);
+      img.src = 'data:image/jpeg;base64,' + donnees;
+      cadre.appendChild(img); figure.appendChild(legende); figure.appendChild(cadre);
+      scene.appendChild(figure); images.push(img);
+    });
+  }
+
+  function rendre(args) {
+    const hauteur = args.hauteur || 620;
+    scene.style.height = (hauteur - document.querySelector('.barre').offsetHeight - 2) + 'px';
+    envoyer('streamlit:setFrameHeight', { height: hauteur });
+    if (args.jeton !== jeton) { construire(args); }   // même document : on garde zoom et rotations
+    disposer();
+  }
+
+  document.getElementById('moins').addEventListener('click', function () { zoom = Math.max(25, zoom - 15); disposer(); });
+  document.getElementById('plus').addEventListener('click', function () { zoom = Math.min(400, zoom + 15); disposer(); });
+  document.getElementById('largeur').addEventListener('click', function () { mode = 'largeur'; zoom = 100; disposer(); });
+  document.getElementById('hauteur').addEventListener('click', function () { mode = 'hauteur'; zoom = 100; disposer(); scene.scrollTop = 0; });
+  document.getElementById('tout').addEventListener('click', function () {
+    images.forEach(function (_img, index) { rotations[index] = ((rotations[index] || 0) + 90) % 360; });
+    disposer(); signaler();
+  });
+  document.getElementById('imprimer').addEventListener('click', function () {
+    const fenetre = window.open('', '_blank');
+    if (!fenetre) { return; }
+    const corps = images.map(function (img) {
+      return '<img src="' + img.src + '" style="width:100%;page-break-after:always;"/>';
+    }).join('');
+    fenetre.document.write('<html><head><title>' + titre.replace(/[<>&]/g, '') + '</title></head><body>' + corps + '</body></html>');
+    fenetre.document.close(); fenetre.focus();
+    setTimeout(function () { fenetre.print(); }, 350);
+  });
+  window.addEventListener('resize', disposer);
+  window.addEventListener('message', function (evenement) {
+    if (evenement.data && evenement.data.type === 'streamlit:render') { rendre(evenement.data.args || {}); }
+  });
+  envoyer('streamlit:componentReady', { apiVersion: 1 });
+</script>
+</body>
+</html>

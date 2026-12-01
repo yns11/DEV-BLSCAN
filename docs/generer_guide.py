@@ -207,7 +207,7 @@ histoire = [
 
     *libre([
         *titre("Valider un scan",
-               "Achat ▸ Scans à valider · Vente ▸ Scans à valider"),
+               "Gestion des scans ▸ Scans à valider"),
         etapes([
             "Sélectionner une ligne de la file, puis <b>« Prendre en charge »</b>. "
             "Le scan vous est réservé : un collègue ne peut pas le traiter en même "
@@ -215,8 +215,10 @@ histoire = [
             "Lire le <b>motif</b> affiché en haut : il indique pourquoi "
             "l'application n'a pas conclu seule (fournisseur non reconnu, numéro "
             "illisible, pas d'avis d'expédition…).",
-            "Vérifier les champs à gauche en les comparant aux pages affichées à "
-            "droite. Zoom et rotation sont disponibles sur l'image.",
+            "Vérifier les trois champs à gauche — <b>numéro, date, tiers</b> — "
+            "en les comparant aux pages affichées à droite. L'image s'ajuste à "
+            "la largeur ou à la hauteur ; une page <b>pivotée</b> est "
+            "enregistrée dans ce sens avec le BL.",
             "Cliquer <b>« Créer le BL »</b>. Un numéro déjà existant est signalé "
             "avant l'enregistrement : aucun doublon ne peut être créé. Si ces "
             "pages sont la suite d'un BL déjà créé, <b>« Ajouter ces pages au "
@@ -263,9 +265,11 @@ histoire = [
 
     KeepTogether([
         *titre("Retrouver et consulter un BL",
-               "Achat ▸ BL réception · Vente ▸ BL expédition"),
+               "Recherche de BL ▸ Bordereaux de livraison"),
         *puces([
-            "Filtrer par période, fournisseur ou client, gestionnaire… Le choix "
+            "Achat et vente sont dans la même vue : la colonne et le filtre "
+            "<b>Sens</b> les distinguent. Filtrer par période, tiers, "
+            "gestionnaire… Le choix "
             "<b>« La période porte sur »</b> permet de chercher par date d'opération "
             "ou par <b>date de saisie</b> — utile pour retrouver un BL ancien "
             "enregistré récemment.",
@@ -274,7 +278,8 @@ histoire = [
             "Cliquer sur une ligne fait apparaître les actions :",
         ]),
         tableau([
-            ("Voir les images", "Les pages scannées du bordereau."),
+            ("Voir les pages", "Les pages scannées du bordereau. Une page "
+                               "pivotée peut y être enregistrée ainsi."),
             ("PDF", "Export du BL, prêt à transmettre."),
             ("Historique", "Toutes les modifications : quoi, par qui, quand."),
             ("Modifier", "Corriger un champ du BL."),
@@ -294,7 +299,8 @@ histoire = [
             ("Rapprochement", "BL et avis d'expédition face à face : ce qui a été "
                               "annoncé sans être reçu, et l'inverse."),
             ("Avis d'expédition", "Les livraisons et expéditions annoncées, "
-                                  "venues de l'ERP."),
+                                  "venues de l'ERP. Les administrateurs "
+                                  "peuvent les actualiser sans attendre."),
         ], largeur_1=40 * mm),
         Spacer(1, 3 * mm),
         encadre(
@@ -312,8 +318,9 @@ histoire = [
             "de votre menu n'est pas une panne.",
             "<b>Copieur indisponible ?</b> Les administrateurs peuvent déposer un "
             "PDF à la main dans Suivi des scans : il suit exactement le même "
-            "traitement. Ils peuvent aussi y <b>lancer la relève et l'analyse</b> "
-            "sans attendre le passage automatique.",
+            "traitement. Ils peuvent aussi y <b>lancer la relève, l'analyse et "
+            "l'actualisation des avis d'expédition</b> sans attendre le passage "
+            "automatique.",
             "Les référentiels, les rôles et les <b>paramètres</b> (dates de "
             "début de rapprochement, règles de découpage…) sont réunis dans "
             "<b>Gestion et paramètres</b>, réservé aux administrateurs.",

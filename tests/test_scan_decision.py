@@ -33,9 +33,6 @@ def _decider(infos, **surcharges):
     options = {
         "desadv_pour_numero": lambda num: None,
         "numero_disponible": lambda num: True,
-        "quai_du_tiers": lambda tiers: None,
-        "quai_defaut": "B15",
-        "plages": PLAGES,
         "auto_sans_desadv": False,
     }
     options.update(surcharges)
@@ -172,20 +169,6 @@ def test_desadv_indisponible_bascule_en_validation_sans_planter():
 # ---------------------------------------------------------------------------
 # Champs dérivés
 # ---------------------------------------------------------------------------
-def test_plage_horaire_deduite_de_lheure_du_scan():
-    """Le réceptionniste scanne au moment de la réception : l'heure du mail
-    est un bien meilleur estimateur qu'une valeur par défaut."""
-    from bl_core import decision
-    assert decision.plage_horaire_de(
-        datetime.datetime(2026, 7, 28, 9, 30), PLAGES) == "08h-10h"
-    assert decision.plage_horaire_de(
-        datetime.datetime(2026, 7, 28, 15, 5), PLAGES) == "14h-16h"
-    assert decision.plage_horaire_de(
-        datetime.datetime(2026, 7, 28, 3, 0), PLAGES) == "00h-06h"
-    assert decision.plage_horaire_de(
-        datetime.datetime(2026, 7, 28, 22, 0), PLAGES) == "20h-00h"
-
-
 def test_date_de_repli_sur_la_reception_du_scan():
     verdict = _decider(_infos(numero_bl="BL-1"),
                        desadv_pour_numero=lambda num: "S-000803 : MOLEX FRANCE")
@@ -193,39 +176,16 @@ def test_date_de_repli_sur_la_reception_du_scan():
     assert verdict.champs["date_lue"] is False
 
 
-def test_quai_du_protocole_logistique_prioritaire():
-    verdict = _decider(_infos(numero_bl="BL-1"),
-                       desadv_pour_numero=lambda num: "S-000803 : MOLEX FRANCE",
-                       quai_du_tiers=lambda tiers: "B06EST")
-    assert verdict.champs["quai"] == "B06EST"
-
-
-def test_quai_par_defaut_sans_pla():
-    verdict = _decider(_infos(numero_bl="BL-1"),
-                       desadv_pour_numero=lambda num: "S-000803 : MOLEX FRANCE")
-    assert verdict.champs["quai"] == "B15"
-
-
-def test_pla_en_erreur_retombe_sur_le_quai_par_defaut():
-    def boum(tiers):
-        raise RuntimeError("table PLA non accordée")
-
-    verdict = _decider(_infos(numero_bl="BL-1"),
-                       desadv_pour_numero=lambda num: "S-000803 : MOLEX FRANCE",
-                       quai_du_tiers=boum)
-    assert verdict.champs["quai"] == "B15"
-
-
 def test_les_champs_sont_toujours_prepares_meme_en_validation():
     """L'écran de validation doit pouvoir pré-remplir même quand la décision
     est « à valider »."""
-    verdict = _decider(_infos(numero_bl="BL-1", tiers="MOLEX FRANCE",
-                              commentaire="Palette abîmée"))
+    verdict = _decider(_infos(numero_bl="BL-1", tiers="MOLEX FRANCE"))
     assert verdict.automatique is False
-    for champ in ("numero", "fournisseur", "date_reception", "plage_horaire",
-                  "quai", "commentaire"):
+    for champ in ("numero", "fournisseur", "date_reception"):
         assert champ in verdict.champs, champ
-    assert verdict.champs["commentaire"] == "Palette abîmée"
+    # Plage horaire, quai et commentaire ne font plus partie d'un BL.
+    for retire in ("plage_horaire", "quai", "commentaire"):
+        assert retire not in verdict.champs, retire
 
 
 # ---------------------------------------------------------------------------
