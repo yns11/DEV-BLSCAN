@@ -116,6 +116,32 @@ def lire_parametres(dbutils, specs) -> dict:
     return valeurs
 
 
+# Noms sous lesquels la ligne d'un message EDI peut porter le numéro de la
+# commande de VENTE, du plus probable au moins probable. La colonne des achats
+# s'appelle `purchordernum` ; son pendant n'a pas le même nom partout.
+_COLONNES_COMMANDE_VENTE = ("salesordernum", "salesordernumber", "salesorderid",
+                            "salesid", "salesorder", "salesnum", "salesordernr")
+
+
+def colonne_commande_vente(colonnes, demandee: str = "") -> str:
+    """Colonne de `siledi_item_line` qui porte le numéro de commande de vente.
+
+    `demandee` (paramètre `sales_order_column` du job) l'emporte si elle
+    existe. Sinon, on cherche parmi les noms connus, puis une colonne dont le
+    nom évoque sans ambiguïté une commande de vente. Renvoie "" si rien ne
+    convient : l'appelant ignore alors les avis de vente au lieu d'échouer.
+    La comparaison ignore la casse ; le nom renvoyé est celui de la table."""
+    reelles = {str(c).lower(): str(c) for c in colonnes}
+    if demandee:
+        return reelles.get(demandee.strip().lower(), "")
+    for candidate in _COLONNES_COMMANDE_VENTE:
+        if candidate in reelles:
+            return reelles[candidate]
+    proches = [nom for bas, nom in reelles.items()
+               if "sales" in bas and any(m in bas for m in ("order", "num", "id"))]
+    return proches[0] if len(proches) == 1 else ""
+
+
 def entier_parametre(valeur: str, nom: str, minimum: int, maximum: int) -> int:
     try:
         entier = int(valeur)

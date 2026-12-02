@@ -103,3 +103,41 @@ def test_les_avis_de_vente_sont_synchronises_par_defaut():
     indication contraire."""
     source = (ROOT / "jobs" / "sync_referentiels_erp.py").read_text()
     assert '("sales_desadv_enabled", "true")' in source
+
+
+def _common():
+    """jobs/common.py, avec le SDK Databricks bouchonné."""
+    for nom, attrs in (("databricks", {}), ("databricks.sdk", {"WorkspaceClient": object})):
+        if nom not in sys.modules:
+            module = types.ModuleType(nom)
+            for cle, valeur in attrs.items():
+                setattr(module, cle, valeur)
+            sys.modules[nom] = module
+    sys.path.insert(0, str(ROOT / "jobs"))
+    import common
+    return common
+
+
+def test_la_colonne_de_commande_de_vente_est_cherchee_pas_supposee():
+    """Incident réel : le job supposait `salesordernum`, absente de la table
+    de l'ERP — « CANNOT_RESOLVE_DATAFRAME_COLUMN ». La colonne est désormais
+    cherchée, et son absence ne fait plus échouer la synchronisation."""
+    trouver = _common().colonne_commande_vente
+    base = ["recid", "documentref", "purchordernum", "itemid", "qty"]
+    assert trouver(base + ["salesordernum"]) == "salesordernum"
+    assert trouver(base + ["SalesId"]) == "SalesId"              # casse de la table
+    assert trouver(base + ["custsalesordernumber"]) == "custsalesordernumber"
+    # Rien d'évident, ou deux candidates : on ne devine pas.
+    assert trouver(base) == ""
+    assert trouver(base + ["salesqty_num", "salesprice_id"]) == ""
+    # Le paramètre du job tranche, s'il désigne une colonne qui existe.
+    assert trouver(base + ["ordernum"], "OrderNum") == "ordernum"
+    assert trouver(base + ["salesordernum"], "colonne_absente") == ""
+
+
+def test_le_job_n_echoue_plus_si_la_colonne_manque():
+    source = (ROOT / "jobs" / "sync_referentiels_erp.py").read_text()
+    assert "lines.salesordernum" not in source
+    assert "lines[colonne_vente]" in source
+    assert '("sales_order_column", "")' in source
+

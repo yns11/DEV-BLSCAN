@@ -16,6 +16,7 @@ from datetime import datetime, timezone
 from itertools import islice
 
 from common import (
+    colonne_commande_vente,
     configure_logging,
     job_dbutils,
     json_metrics,
@@ -57,6 +58,9 @@ PARAMETRES = [
     ("lakebase_endpoint", ""),
     ("pg_user", ""),
     ("sales_desadv_enabled", "true"),
+    # Colonne de siledi_item_line portant le numéro de commande de vente.
+    # Vide : recherchée automatiquement parmi les noms usuels.
+    ("sales_order_column", ""),
 ]
 
 
@@ -88,6 +92,7 @@ def parametres():
         lakebase_endpoint=valeurs["lakebase_endpoint"],
         pg_user=valeurs["pg_user"],
         sales_desadv_enabled=valeurs["sales_desadv_enabled"],
+        sales_order_column=valeurs["sales_order_column"],
     )
 
 
@@ -193,7 +198,24 @@ def main() -> None:
         .dropDuplicates(["numero_bl"])
     )
     desadv_sales = None
+    # Les avis de VENTE se rattachent au client par la commande de vente de la
+    # ligne EDI. Le nom de cette colonne varie : on la cherche au lieu de la
+    # supposer, et son absence n'empêche pas de synchroniser le reste.
+    colonne_vente = ""
     if args.sales_desadv_enabled == "true":
+        colonne_vente = colonne_commande_vente(lines.columns, args.sales_order_column)
+        if not colonne_vente:
+            logger.warning(
+                "Avis d'expédition VENTE ignorés : %s. Colonnes de %s.siledi_item_line : "
+                "%s. Indiquez la bonne dans le paramètre sales_order_column du job.",
+                (f"la colonne « {args.sales_order_column} » n'existe pas"
+                 if args.sales_order_column else
+                 "aucune colonne ne porte visiblement le numéro de commande de vente"),
+                erp, ", ".join(sorted(lines.columns)))
+        else:
+            logger.info("Avis d'expédition VENTE : commande lue dans la colonne « %s ».",
+                        colonne_vente)
+    if colonne_vente:
         edi_sales = spark.sql(
             f"""
             SELECT recid, issuedatetime,
@@ -217,7 +239,7 @@ def main() -> None:
         )
         desadv_sales = (
             lines.join(edi_sales, lines.documentref == edi_sales.recid)
-            .join(sales_orders, lines.salesordernum == sales_orders.salesid)
+            .join(sales_orders, lines[colonne_vente] == sales_orders.salesid)
             .select(
                 edi_sales.numero_bl,
                 sales_orders.source_key.alias("tiers_source_key"),
@@ -254,6 +276,7 @@ def main() -> None:
         "clients": clients.count(),
         "desadv_purchase": desadv_purchase.count(),
         "desadv_sales": desadv_sales.count() if desadv_sales is not None else 0,
+        "desadv_sales_colonne": colonne_vente or "(avis de vente non synchronisés)",
         "reconciled_changed": 0,
     }
     endpoint = resoudre_endpoint(workspace, args.pg_host, args.lakebase_endpoint)
