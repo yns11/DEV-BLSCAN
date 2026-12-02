@@ -118,21 +118,35 @@ def _common():
     return common
 
 
+# Colonnes réelles de `siledi_item_line` chez eMotors qui touchent à une commande.
+COLONNES_REELLES = ["recid", "documentref", "itemid", "purchordernum", "orderid",
+                    "custordernum", "salesqty", "salesqty_uom", "salesprice",
+                    "netsalesprice", "packingslipid", "inventtransid"]
+
+
 def test_la_colonne_de_commande_de_vente_est_cherchee_pas_supposee():
     """Incident réel : le job supposait `salesordernum`, absente de la table
-    de l'ERP — « CANNOT_RESOLVE_DATAFRAME_COLUMN ». La colonne est désormais
-    cherchée, et son absence ne fait plus échouer la synchronisation."""
-    trouver = _common().colonne_commande_vente
-    base = ["recid", "documentref", "purchordernum", "itemid", "qty"]
-    assert trouver(base + ["salesordernum"]) == "salesordernum"
-    assert trouver(base + ["SalesId"]) == "SalesId"              # casse de la table
-    assert trouver(base + ["custsalesordernumber"]) == "custsalesordernumber"
-    # Rien d'évident, ou deux candidates : on ne devine pas.
-    assert trouver(base) == ""
-    assert trouver(base + ["salesqty_num", "salesprice_id"]) == ""
+    de l'ERP — « CANNOT_RESOLVE_DATAFRAME_COLUMN ». Les colonnes à essayer
+    sont désormais prises parmi celles qui existent."""
+    candidates = _common().colonnes_commande_vente
+    # La table réelle : pas de `salesordernum`, mais deux candidates — et
+    # aucune des colonnes de quantité ou de prix « sales… ».
+    assert candidates(COLONNES_REELLES) == ["orderid", "custordernum"]
+    # Un nom explicite, s'il existe, passe devant ; la casse de la table est gardée.
+    assert candidates(COLONNES_REELLES + ["SalesId"])[0] == "SalesId"
+    assert candidates(["recid", "custsalesordernumber"]) == ["custsalesordernumber"]
+    assert candidates(["recid", "documentref", "purchordernum"]) == []
     # Le paramètre du job tranche, s'il désigne une colonne qui existe.
-    assert trouver(base + ["ordernum"], "OrderNum") == "ordernum"
-    assert trouver(base + ["salesordernum"], "colonne_absente") == ""
+    assert candidates(COLONNES_REELLES, "CustOrderNum") == ["custordernum"]
+    assert candidates(COLONNES_REELLES, "colonne_absente") == []
+
+
+def test_la_colonne_retenue_est_celle_qui_retrouve_des_commandes():
+    meilleure = _common().meilleure_colonne
+    assert meilleure({"orderid": 0, "custordernum": 42}) == "custordernum"
+    assert meilleure({"orderid": 7, "custordernum": 7}) == "orderid"   # ordre de préférence
+    assert meilleure({"orderid": 0, "custordernum": 0}) == ""          # on ne devine pas
+    assert meilleure({}) == ""
 
 
 def test_le_job_n_echoue_plus_si_la_colonne_manque():
@@ -140,4 +154,69 @@ def test_le_job_n_echoue_plus_si_la_colonne_manque():
     assert "lines.salesordernum" not in source
     assert "lines[colonne_vente]" in source
     assert '("sales_order_column", "")' in source
+    assert "choisir_commande_vente(" in source
 
+
+@pytest.fixture(scope="module")
+def spark():
+    pyspark = pytest.importorskip("pyspark")
+    from pyspark.sql import SparkSession
+    session = (SparkSession.builder.master("local[1]").appName("test-sync")
+               .config("spark.ui.enabled", "false")
+               .config("spark.sql.shuffle.partitions", "1").getOrCreate())
+    yield session
+    session.stop()
+
+
+def _lignes_et_commandes(spark, lignes):
+    colonnes = "documentref long, orderid string, custordernum string, purchordernum string"
+    return (spark.createDataFrame(lignes, colonnes),
+            spark.createDataFrame([("CV0001", "C1", "C1 : Client un"),
+                                   ("CV0002", "C2", "C2 : Client deux")],
+                                  "salesid string, source_key string, name string"))
+
+
+def test_spark_choisit_la_colonne_d_apres_les_donnees(spark):
+    """Sur un vrai moteur Spark : la colonne retenue est celle dont les valeurs
+    sont des numéros de commande de vente, quel que soit son nom."""
+    common = _common()
+    candidates = ["orderid", "custordernum"]
+    # Cas 1 : le numéro de commande de vente est dans `orderid`.
+    lignes, commandes = _lignes_et_commandes(spark, [
+        (1, "CV0001", "REF-CLIENT-9", None), (1, "CV0001", "REF-CLIENT-9", None),
+        (2, "CV0002", None, None)])
+    assert common.choisir_commande_vente(lignes, commandes, candidates) == (
+        "orderid", {"orderid": 3, "custordernum": 0})
+    # Cas 2 : il est dans `custordernum`, `orderid` porte autre chose.
+    lignes, commandes = _lignes_et_commandes(spark, [
+        (1, "000123", "CV0001", None), (2, None, "CV0002", None)])
+    assert common.choisir_commande_vente(lignes, commandes, candidates) == (
+        "custordernum", {"orderid": 0, "custordernum": 2})
+    # Cas 3 : rien ne se rattache — pas de colonne, et de quoi diagnostiquer.
+    lignes, commandes = _lignes_et_commandes(spark, [(1, "000123", "REF-9", None)])
+    assert common.choisir_commande_vente(lignes, commandes, candidates) == (
+        "", {"orderid": 0, "custordernum": 0})
+    assert common.echantillon(lignes, "orderid") == ["000123"]
+    assert sorted(common.echantillon(commandes, "salesid")) == ["CV0001", "CV0002"]
+    assert common.choisir_commande_vente(lignes, commandes, []) == ("", {})
+
+
+def test_spark_la_jointure_du_job_rattache_l_avis_au_client(spark):
+    """La jointure du job, telle qu'écrite, avec la colonne choisie."""
+    common = _common()
+    lines, sales_orders = _lignes_et_commandes(spark, [
+        (10, "CV0001", "X", None), (10, "CV0001", "X", None), (11, "CV0002", "Y", None),
+        (12, "INCONNUE", "Z", None), (99, None, None, "CO0001")])
+    edi_sales = spark.createDataFrame(
+        [(10, "BL-V-1"), (11, "BL-V-2"), (12, "BL-V-3")], "recid long, numero_bl string")
+    lignes_vente = lines.join(edi_sales, lines.documentref == edi_sales.recid, "left_semi")
+    assert lignes_vente.count() == 4                     # la ligne d'achat est écartée
+    colonne_vente, _ = common.choisir_commande_vente(
+        lignes_vente, sales_orders, ["orderid", "custordernum"])
+    resultat = (
+        lines.join(edi_sales, lines.documentref == edi_sales.recid)
+        .join(sales_orders, lines[colonne_vente] == sales_orders.salesid)
+        .select(edi_sales.numero_bl, sales_orders.source_key.alias("tiers_source_key"))
+        .dropDuplicates(["numero_bl"])
+    )
+    assert sorted(tuple(r) for r in resultat.collect()) == [("BL-V-1", "C1"), ("BL-V-2", "C2")]

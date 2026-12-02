@@ -16,8 +16,10 @@ from datetime import datetime, timezone
 from itertools import islice
 
 from common import (
-    colonne_commande_vente,
+    choisir_commande_vente,
+    colonnes_commande_vente,
     configure_logging,
+    echantillon,
     job_dbutils,
     json_metrics,
     identite_connexion,
@@ -199,23 +201,11 @@ def main() -> None:
     )
     desadv_sales = None
     # Les avis de VENTE se rattachent au client par la commande de vente de la
-    # ligne EDI. Le nom de cette colonne varie : on la cherche au lieu de la
-    # supposer, et son absence n'empêche pas de synchroniser le reste.
+    # ligne EDI. La colonne qui la porte dépend du paramétrage de l'ERP : on
+    # retient celle dont les valeurs retrouvent vraiment des commandes de
+    # vente, et son absence n'empêche pas de synchroniser le reste.
     colonne_vente = ""
     if args.sales_desadv_enabled == "true":
-        colonne_vente = colonne_commande_vente(lines.columns, args.sales_order_column)
-        if not colonne_vente:
-            logger.warning(
-                "Avis d'expédition VENTE ignorés : %s. Colonnes de %s.siledi_item_line : "
-                "%s. Indiquez la bonne dans le paramètre sales_order_column du job.",
-                (f"la colonne « {args.sales_order_column} » n'existe pas"
-                 if args.sales_order_column else
-                 "aucune colonne ne porte visiblement le numéro de commande de vente"),
-                erp, ", ".join(sorted(lines.columns)))
-        else:
-            logger.info("Avis d'expédition VENTE : commande lue dans la colonne « %s ».",
-                        colonne_vente)
-    if colonne_vente:
         edi_sales = spark.sql(
             f"""
             SELECT recid, issuedatetime,
@@ -237,6 +227,32 @@ def main() -> None:
             WHERE rn = 1
             """
         )
+        lignes_vente = lines.join(edi_sales, lines.documentref == edi_sales.recid, "left_semi")
+        candidates = colonnes_commande_vente(lines.columns, args.sales_order_column)
+        colonne_vente, correspondances = choisir_commande_vente(
+            lignes_vente, sales_orders, candidates)
+        if colonne_vente:
+            logger.info(
+                "Avis d'expédition VENTE : commande lue dans la colonne « %s » "
+                "(lignes rattachées à une commande de vente, par colonne essayée : %s).",
+                colonne_vente, correspondances)
+        elif args.sales_order_column and not candidates:
+            logger.warning(
+                "Avis d'expédition VENTE ignorés : la colonne « %s » (paramètre "
+                "sales_order_column) n'existe pas dans %s.siledi_item_line. Colonnes : %s.",
+                args.sales_order_column, erp, ", ".join(sorted(lines.columns)))
+        else:
+            # Rien ne se rattache : on montre de quoi comprendre pourquoi.
+            logger.warning(
+                "Avis d'expédition VENTE ignorés : sur %s ligne(s) d'avis de vente, aucune "
+                "colonne essayée ne contient un numéro de commande de vente connu. "
+                "Exemples de valeurs — %s ; sales_table.salesid : %s. Indiquez la bonne "
+                "colonne dans le paramètre sales_order_column du job.",
+                lignes_vente.count(),
+                " ; ".join(f"{c} : {echantillon(lignes_vente, c)}" for c in candidates)
+                or "aucune colonne candidate",
+                echantillon(sales_orders, "salesid"))
+    if colonne_vente:
         desadv_sales = (
             lines.join(edi_sales, lines.documentref == edi_sales.recid)
             .join(sales_orders, lines[colonne_vente] == sales_orders.salesid)

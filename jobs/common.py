@@ -116,30 +116,75 @@ def lire_parametres(dbutils, specs) -> dict:
     return valeurs
 
 
-# Noms sous lesquels la ligne d'un message EDI peut porter le numéro de la
-# commande de VENTE, du plus probable au moins probable. La colonne des achats
-# s'appelle `purchordernum` ; son pendant n'a pas le même nom partout.
+# Colonnes de `siledi_item_line` qui peuvent porter le numéro de la commande de
+# VENTE, de la plus probable à la moins probable. Côté achat la colonne
+# s'appelle `purchordernum` ; il n'existe pas de pendant du même nom, et la
+# bonne colonne dépend du paramétrage EDI de l'ERP. On ne la devine donc pas
+# sur son nom : on retient celle dont les valeurs retrouvent réellement des
+# commandes de vente (voir `choisir_commande_vente`).
 _COLONNES_COMMANDE_VENTE = ("salesordernum", "salesordernumber", "salesorderid",
-                            "salesid", "salesorder", "salesnum", "salesordernr")
+                            "salesid", "salesorder", "salesnum", "salesordernr",
+                            "orderid", "custordernum")
 
 
-def colonne_commande_vente(colonnes, demandee: str = "") -> str:
-    """Colonne de `siledi_item_line` qui porte le numéro de commande de vente.
+def colonnes_commande_vente(colonnes, demandee: str = "") -> list[str]:
+    """Colonnes de `siledi_item_line` à essayer pour la commande de vente.
 
-    `demandee` (paramètre `sales_order_column` du job) l'emporte si elle
-    existe. Sinon, on cherche parmi les noms connus, puis une colonne dont le
-    nom évoque sans ambiguïté une commande de vente. Renvoie "" si rien ne
-    convient : l'appelant ignore alors les avis de vente au lieu d'échouer.
-    La comparaison ignore la casse ; le nom renvoyé est celui de la table."""
+    `demandee` (paramètre `sales_order_column` du job) est seule retenue si
+    elle est renseignée — liste vide si elle n'existe pas. Sinon : les noms
+    connus présents dans la table, dans l'ordre de préférence, puis toute
+    colonne dont le nom évoque une commande de vente. La comparaison ignore la
+    casse ; les noms renvoyés sont ceux de la table."""
     reelles = {str(c).lower(): str(c) for c in colonnes}
     if demandee:
-        return reelles.get(demandee.strip().lower(), "")
-    for candidate in _COLONNES_COMMANDE_VENTE:
-        if candidate in reelles:
-            return reelles[candidate]
-    proches = [nom for bas, nom in reelles.items()
-               if "sales" in bas and any(m in bas for m in ("order", "num", "id"))]
-    return proches[0] if len(proches) == 1 else ""
+        nom = reelles.get(demandee.strip().lower())
+        return [nom] if nom else []
+    candidates = [reelles[c] for c in _COLONNES_COMMANDE_VENTE if c in reelles]
+    candidates += [nom for bas, nom in reelles.items()
+                   if nom not in candidates and "sales" in bas
+                   and any(m in bas for m in ("order", "num", "id"))]
+    return candidates
+
+
+def meilleure_colonne(correspondances: dict) -> str:
+    """Colonne qui retrouve le plus de commandes ; "" si aucune n'en retrouve.
+
+    À égalité, la première l'emporte : `correspondances` suit l'ordre de
+    préférence de `colonnes_commande_vente`."""
+    meilleure, maximum = "", 0
+    for colonne, nombre in correspondances.items():
+        if nombre > maximum:
+            meilleure, maximum = colonne, nombre
+    return meilleure
+
+
+def choisir_commande_vente(lignes_vente, commandes, candidates) -> tuple[str, dict]:
+    """Colonne des lignes EDI de vente qui se rattache à `sales_table.salesid`.
+
+    `lignes_vente` : lignes des avis d'expédition de vente (DataFrame Spark) ;
+    `commandes` : DataFrame portant une colonne `salesid`. Pour chaque
+    candidate, compte les lignes dont la valeur est un numéro de commande de
+    vente existant, et retient la meilleure. Renvoie (colonne, décomptes) ;
+    colonne "" si aucune candidate ne retrouve de commande."""
+    from pyspark.sql import functions as F
+
+    connues = commandes.select(F.col("salesid").alias("_commande")).distinct()
+    correspondances = {}
+    for colonne in candidates:
+        cles = lignes_vente.select(F.col(colonne).cast("string").alias("_cle"))
+        correspondances[colonne] = cles.join(
+            connues, F.col("_cle") == F.col("_commande"), "left_semi").count()
+    return meilleure_colonne(correspondances), correspondances
+
+
+def echantillon(dataframe, colonne: str, taille: int = 3) -> list[str]:
+    """Quelques valeurs non vides d'une colonne, pour un message de diagnostic."""
+    from pyspark.sql import functions as F
+
+    valeur = F.trim(F.col(colonne).cast("string"))
+    lignes = (dataframe.select(valeur.alias("v")).where(F.col("v").isNotNull() & (F.col("v") != ""))
+              .distinct().limit(taille).collect())
+    return [ligne["v"] for ligne in lignes]
 
 
 def entier_parametre(valeur: str, nom: str, minimum: int, maximum: int) -> int:

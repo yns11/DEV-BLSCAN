@@ -120,6 +120,7 @@ actif.
 | `catalogue_staging` | `emotors_data_champions` |
 | `schema_staging` | `bl_scan_staging` |
 | `sales_desadv_enabled` | `true` — les avis d'expédition **vente** sont synchronisés ; `false` pour les désactiver |
+| `sales_order_column` | vide — colonne de `siledi_item_line` qui porte le numéro de commande de **vente**. Laissé vide, le job essaie `orderid` puis `custordernum` et retient celle dont les valeurs retrouvent des `sales_table.salesid` (le log indique laquelle, avec les décomptes). À renseigner seulement pour imposer une autre colonne. Si aucune ne convient, les avis de vente sont ignorés et le reste est synchronisé. |
 
 Ce job est le **carburant de l'automatisation** : sans DESADV à jour, la voie de
 confiance maximale ne se déclenche jamais et tous les scans partent en
