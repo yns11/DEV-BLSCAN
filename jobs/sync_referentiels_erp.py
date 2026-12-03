@@ -16,15 +16,13 @@ from datetime import datetime, timezone
 from itertools import islice
 
 from common import (
-    choisir_commande_vente,
-    colonnes_commande_vente,
     configure_logging,
-    echantillon,
     job_dbutils,
     json_metrics,
     identite_connexion,
     lakebase_connection,
     lire_parametres,
+    preparer_bl_core,
     resoudre_endpoint,
 )
 from databricks.sdk import WorkspaceClient
@@ -60,9 +58,6 @@ PARAMETRES = [
     ("lakebase_endpoint", ""),
     ("pg_user", ""),
     ("sales_desadv_enabled", "true"),
-    # Colonne de siledi_item_line portant le numéro de commande de vente.
-    # Vide : recherchée automatiquement parmi les noms usuels.
-    ("sales_order_column", ""),
 ]
 
 
@@ -94,7 +89,6 @@ def parametres():
         lakebase_endpoint=valeurs["lakebase_endpoint"],
         pg_user=valeurs["pg_user"],
         sales_desadv_enabled=valeurs["sales_desadv_enabled"],
-        sales_order_column=valeurs["sales_order_column"],
     )
 
 
@@ -126,6 +120,195 @@ def dates_debut_rapprochement(connection, schema: str) -> tuple:
     return _date("rapprochement.debut_achat"), _date("rapprochement.debut_vente")
 
 
+def _colonnes(spark, table: str) -> set:
+    """Colonnes d'une table (en minuscules) ; ensemble vide si elle n'existe
+    pas ou n'est pas lisible."""
+    try:
+        return {c.lower() for c in spark.table(table).columns}
+    except Exception as exc:
+        logger.warning("Table %s illisible : %s", table, str(exc).splitlines()[0][:200])
+        return set()
+
+
+def _un_par(dataframe, cle: str, *ordre):
+    """Une seule ligne par valeur de `cle`, choisie de façon déterministe."""
+    fenetre = Window.partitionBy(cle).orderBy(*ordre)
+    return (dataframe.withColumn("_rn", F.row_number().over(fenetre))
+            .where(F.col("_rn") == 1).drop("_rn"))
+
+
+def _messages_edi(spark, erp: str, type_message: str, colonne_numero: str):
+    """Dernier message EDI de chaque numéro de BL, pour un type de message."""
+    return spark.sql(
+        f"""
+        SELECT recid, issuedatetime, CAST(integrationdate AS DATE) AS integrationdate,
+               {colonne_numero} AS numero_bl,
+               CASE CAST(messagestate AS INT)
+                 WHEN 2 THEN 'OK' WHEN 3 THEN 'EDI NOK' ELSE NULL
+               END AS statut_edi
+        FROM (
+          SELECT *, ROW_NUMBER() OVER (
+            PARTITION BY {colonne_numero}
+            ORDER BY issuedatetime DESC, recid DESC
+          ) AS rn
+          FROM {erp}.siledimessage
+          WHERE messagetype = '{type_message}'
+            AND {colonne_numero} IS NOT NULL
+            AND trim({colonne_numero}) <> ''
+        ) x
+        WHERE rn = 1
+        """
+    )
+
+
+def lire_erp(spark, erp: str, avec_ventes: bool = True) -> dict:
+    """Lit l'ERP et renvoie les jeux de données à synchroniser.
+
+    Clés : `suppliers`, `clients` (source_key, name), `desadv_purchase`,
+    `desadv_sales` (ou None), `commandes` (sens, commande, commande_longue,
+    tiers_source_key). Un avis d'expédition porte : numero_bl,
+    tiers_source_key, nom_fournisseur, commande, issuedatetime,
+    integrationdate, statut_edi.
+
+    Règles de l'ERP (normes de nommage eMotors) :
+
+    * **Fournisseurs** — ceux des commandes ouvertes (`purchid` en `CO-…`),
+      plus ceux des commandes ponctuelles qui portent au moins une ligne
+      d'article de production (`itemid` en `P-00…`).
+    * **Avis d'expédition ACHAT** — ils n'existent que pour les commandes
+      ouvertes : numéro de BL dans `documentreference1`, commande dans
+      `siledi_item_line.purchordernum` (= `purch_table.purchid`).
+    * **Avis d'expédition VENTE** — `documentreference1` est vide pour ces
+      messages : le numéro de BL est `documentid`. La ligne EDI ne porte pas la
+      commande de vente : on la retrouve par `inventtransid` →
+      `sales_line.inventtransid` → `sales_table.salesid`.
+    * **Commandes** — `purchid` / `salesid`, et pour les achats la forme
+      longue imprimée sur les documents (`npeorderref`, « PO-… »).
+    """
+    lines = spark.table(f"{erp}.siledi_item_line")
+
+    # --- Commandes d'achat et fournisseurs --------------------------------
+    achats = _colonnes(spark, f"{erp}.purch_table")
+    longue = "pt.npeorderref" if "npeorderref" in achats else "CAST(NULL AS STRING)"
+    if {"purchid", "itemid"} <= _colonnes(spark, f"{erp}.purch_line"):
+        ponctuelles = f"""
+            OR EXISTS (SELECT 1 FROM {erp}.purch_line pl
+                       WHERE pl.purchid = pt.purchid AND pl.itemid LIKE 'P-00%')"""
+    else:
+        ponctuelles = ""
+        logger.warning("%s.purch_line indisponible : seuls les fournisseurs des "
+                       "commandes ouvertes (CO-…) sont synchronisés.", erp)
+    purchase_orders = spark.sql(
+        f"""
+        SELECT pt.purchid, {longue} AS npeorderref, pt.orderaccount AS source_key,
+               concat(pt.orderaccount, ' : ', pt.purchname) AS name,
+               pt.purchid LIKE 'CO%' AS ouverte
+        FROM {erp}.purch_table pt
+        WHERE pt.purchid IS NOT NULL
+          AND pt.orderaccount IS NOT NULL AND pt.purchname IS NOT NULL
+          AND (pt.purchid LIKE 'CO%'{ponctuelles})
+        """
+    )
+    # Un seul libellé par fournisseur, toujours le même d'une exécution à
+    # l'autre : celui de sa commande ouverte la plus récente, à défaut de sa
+    # commande la plus récente. Les avis et les commandes s'y rattachent par
+    # le compte, jamais par le libellé d'une commande particulière.
+    suppliers = _un_par(purchase_orders, "source_key",
+                        F.col("ouverte").desc(), F.col("purchid").desc()
+                        ).select("source_key", "name")
+
+    # --- Commandes de vente et clients -------------------------------------
+    sales_orders = spark.sql(
+        f"""
+        SELECT salesid, custaccount AS source_key,
+               concat(custaccount, ' : ', salesname) AS name
+        FROM {erp}.sales_table
+        WHERE salesid IS NOT NULL
+          AND custaccount IS NOT NULL AND salesname IS NOT NULL
+        """
+    )
+    clients = _un_par(sales_orders, "source_key", F.col("salesid").desc()
+                      ).select("source_key", "name")
+
+    # --- Avis d'expédition ACHAT : commandes ouvertes uniquement ----------
+    edi = _messages_edi(spark, erp, "DespatchAdvice-Purchase", "documentreference1")
+    ouvertes = purchase_orders.where(F.col("ouverte")).select(
+        F.col("purchid").alias("commande"), F.col("source_key").alias("tiers_source_key"))
+    noms_fournisseurs = suppliers.select(
+        F.col("source_key").alias("_cle"), F.col("name").alias("nom_fournisseur"))
+    desadv_purchase = _un_par(
+        lines.select(F.col("documentref").alias("_doc"),
+                     F.col("purchordernum").alias("_commande"))
+        .join(edi, F.col("_doc") == edi.recid)
+        .join(ouvertes, F.col("_commande") == ouvertes.commande)
+        .join(noms_fournisseurs, F.col("tiers_source_key") == F.col("_cle")),
+        "numero_bl", F.col("commande"),
+    ).select("numero_bl", "tiers_source_key", "nom_fournisseur", "commande",
+             "issuedatetime", "integrationdate", "statut_edi")
+
+    # --- Avis d'expédition VENTE ------------------------------------------
+    desadv_sales = None
+    if avec_ventes:
+        manquantes = []
+        if "documentid" not in _colonnes(spark, f"{erp}.siledimessage"):
+            manquantes.append("siledimessage.documentid")
+        if "inventtransid" not in {c.lower() for c in lines.columns}:
+            manquantes.append("siledi_item_line.inventtransid")
+        if not {"inventtransid", "salesid"} <= _colonnes(spark, f"{erp}.sales_line"):
+            manquantes.append("sales_line (inventtransid, salesid)")
+        if manquantes:
+            logger.warning("Avis d'expédition VENTE ignorés : introuvable dans %s — %s.",
+                           erp, ", ".join(manquantes))
+        else:
+            edi_sales = _messages_edi(spark, erp, "DespatchAdvice-Sales", "documentid")
+            lignes_vente = spark.table(f"{erp}.sales_line").select(
+                F.col("inventtransid").alias("_lot"),
+                F.col("salesid").alias("commande"),
+            ).where(F.col("_lot").isNotNull()).dropDuplicates(["_lot"])
+            commandes_vente = sales_orders.select(
+                F.col("salesid").alias("_salesid"),
+                F.col("source_key").alias("tiers_source_key"))
+            noms_clients = clients.select(
+                F.col("source_key").alias("_cle"), F.col("name").alias("nom_fournisseur"))
+            desadv_sales = _un_par(
+                lines.select(F.col("documentref").alias("_doc"),
+                             F.col("inventtransid").alias("_transid"))
+                .join(edi_sales, F.col("_doc") == edi_sales.recid)
+                .join(lignes_vente, F.col("_transid") == F.col("_lot"))
+                .join(commandes_vente, F.col("commande") == F.col("_salesid"))
+                .join(noms_clients, F.col("tiers_source_key") == F.col("_cle")),
+                "numero_bl", F.col("commande"),
+            ).select("numero_bl", "tiers_source_key", "nom_fournisseur", "commande",
+                     "issuedatetime", "integrationdate", "statut_edi")
+
+    # --- Commandes ----------------------------------------------------------
+    commandes = purchase_orders.select(
+        F.lit("ACHAT").alias("sens"),
+        F.col("purchid").alias("commande"),
+        F.when(F.trim(F.col("npeorderref")) != "", F.trim(F.col("npeorderref")))
+        .alias("commande_longue"),
+        F.col("source_key").alias("tiers_source_key"),
+    ).unionByName(sales_orders.select(
+        F.lit("VENTE").alias("sens"),
+        F.col("salesid").alias("commande"),
+        F.lit(None).cast("string").alias("commande_longue"),
+        F.col("source_key").alias("tiers_source_key"),
+    )).dropDuplicates(["sens", "commande"])
+
+    return {"suppliers": suppliers, "clients": clients,
+            "desadv_purchase": desadv_purchase, "desadv_sales": desadv_sales,
+            "commandes": commandes}
+
+
+def table_presente(connection, schema: str, table: str, colonne: str) -> bool:
+    """La colonne existe-t-elle dans Lakebase (migration jouée) ?"""
+    with connection.transaction(), connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema = %s "
+            "AND table_name = %s AND column_name = %s", (schema, table, colonne))
+        return cursor.fetchone() is not None
+
+
 def main() -> None:
     configure_logging()
     args = parametres()
@@ -136,155 +319,28 @@ def main() -> None:
     erp = f"{args.catalog_erp}.{args.schema_erp}"
     staging = f"{args.catalog_staging}.{args.schema_staging}"
 
-    edi = spark.sql(
-        f"""
-        SELECT recid, issuedatetime, CAST(integrationdate AS DATE) AS integrationdate,
-               documentreference1 AS numero_bl,
-               CASE CAST(messagestate AS INT)
-                 WHEN 2 THEN 'OK' WHEN 3 THEN 'EDI NOK' ELSE NULL
-               END AS statut_edi
-        FROM (
-          SELECT *, ROW_NUMBER() OVER (
-            PARTITION BY documentreference1
-            ORDER BY issuedatetime DESC, recid DESC
-          ) AS rn
-          FROM {erp}.siledimessage
-          WHERE messagetype = 'DespatchAdvice-Purchase'
-            AND documentreference1 IS NOT NULL
-            AND trim(documentreference1) <> ''
-        ) x
-        WHERE rn = 1
-        """
-    )
-    purchase_orders = spark.sql(
-        f"""
-        SELECT purchid, orderaccount AS source_key,
-               concat(orderaccount, ' : ', purchname) AS name
-        FROM {erp}.purch_table
-        WHERE purchid LIKE 'CO%'
-          AND orderaccount IS NOT NULL AND purchname IS NOT NULL
-        """
-    )
-    suppliers = purchase_orders.select("source_key", "name").dropDuplicates(["source_key"])
-    sales_orders = spark.sql(
-        f"""
-        SELECT salesid, custaccount AS source_key,
-               concat(custaccount, ' : ', salesname) AS name
-        FROM {erp}.sales_table
-        WHERE salesid IS NOT NULL
-          AND custaccount IS NOT NULL AND salesname IS NOT NULL
-        """
-    )
-    clients = (
-        sales_orders.withColumn(
-            "rn",
-            F.row_number().over(
-                Window.partitionBy("source_key").orderBy(F.col("salesid").desc())
-            ),
-        )
-        .where(F.col("rn") == 1)
-        .select("source_key", "name")
-    )
-    lines = spark.table(f"{erp}.siledi_item_line")
-    desadv_purchase = (
-        lines.join(edi, lines.documentref == edi.recid)
-        .join(purchase_orders, lines.purchordernum == purchase_orders.purchid)
-        .select(
-            edi.numero_bl,
-            purchase_orders.source_key.alias("tiers_source_key"),
-            purchase_orders.name.alias("nom_fournisseur"),
-            edi.issuedatetime,
-            edi.integrationdate,
-            edi.statut_edi,
-        )
-        .dropDuplicates(["numero_bl"])
-    )
-    desadv_sales = None
-    # Les avis de VENTE se rattachent au client par la commande de vente de la
-    # ligne EDI. La colonne qui la porte dépend du paramétrage de l'ERP : on
-    # retient celle dont les valeurs retrouvent vraiment des commandes de
-    # vente, et son absence n'empêche pas de synchroniser le reste.
-    colonne_vente = ""
-    if args.sales_desadv_enabled == "true":
-        edi_sales = spark.sql(
-            f"""
-            SELECT recid, issuedatetime,
-                   CAST(integrationdate AS DATE) AS integrationdate,
-                   documentreference1 AS numero_bl,
-                   CASE CAST(messagestate AS INT)
-                     WHEN 2 THEN 'OK' WHEN 3 THEN 'EDI NOK' ELSE NULL
-                   END AS statut_edi
-            FROM (
-              SELECT *, ROW_NUMBER() OVER (
-                PARTITION BY documentreference1
-                ORDER BY issuedatetime DESC, recid DESC
-              ) AS rn
-              FROM {erp}.siledimessage
-              WHERE messagetype = 'DespatchAdvice-Sales'
-                AND documentreference1 IS NOT NULL
-                AND trim(documentreference1) <> ''
-            ) x
-            WHERE rn = 1
-            """
-        )
-        lignes_vente = lines.join(edi_sales, lines.documentref == edi_sales.recid, "left_semi")
-        candidates = colonnes_commande_vente(lines.columns, args.sales_order_column)
-        colonne_vente, correspondances = choisir_commande_vente(
-            lignes_vente, sales_orders, candidates)
-        if colonne_vente:
-            logger.info(
-                "Avis d'expédition VENTE : commande lue dans la colonne « %s » "
-                "(lignes rattachées à une commande de vente, par colonne essayée : %s).",
-                colonne_vente, correspondances)
-        elif args.sales_order_column and not candidates:
-            logger.warning(
-                "Avis d'expédition VENTE ignorés : la colonne « %s » (paramètre "
-                "sales_order_column) n'existe pas dans %s.siledi_item_line. Colonnes : %s.",
-                args.sales_order_column, erp, ", ".join(sorted(lines.columns)))
-        else:
-            # Rien ne se rattache : on montre de quoi comprendre pourquoi.
-            logger.warning(
-                "Avis d'expédition VENTE ignorés : sur %s ligne(s) d'avis de vente, aucune "
-                "colonne essayée ne contient un numéro de commande de vente connu. "
-                "Exemples de valeurs — %s ; sales_table.salesid : %s. Indiquez la bonne "
-                "colonne dans le paramètre sales_order_column du job.",
-                lignes_vente.count(),
-                " ; ".join(f"{c} : {echantillon(lignes_vente, c)}" for c in candidates)
-                or "aucune colonne candidate",
-                echantillon(sales_orders, "salesid"))
-    if colonne_vente:
-        desadv_sales = (
-            lines.join(edi_sales, lines.documentref == edi_sales.recid)
-            .join(sales_orders, lines[colonne_vente] == sales_orders.salesid)
-            .select(
-                edi_sales.numero_bl,
-                sales_orders.source_key.alias("tiers_source_key"),
-                sales_orders.name.alias("nom_fournisseur"),
-                edi_sales.issuedatetime,
-                edi_sales.integrationdate,
-                edi_sales.statut_edi,
-            )
-            .dropDuplicates(["numero_bl"])
-        )
+    sources = lire_erp(spark, erp, avec_ventes=args.sales_desadv_enabled == "true")
+    suppliers, clients = sources["suppliers"], sources["clients"]
+    desadv_purchase, desadv_sales = sources["desadv_purchase"], sources["desadv_sales"]
+    commandes = sources["commandes"]
 
     spark.sql(f"CREATE SCHEMA IF NOT EXISTS {staging}")
     for name, dataframe in (
         ("fournisseurs_erp", suppliers),
         ("clients_erp", clients),
         ("desadv_achat_erp", desadv_purchase),
+        ("desadv_vente_erp", desadv_sales),
+        ("commandes_erp", commandes),
     ):
+        if dataframe is None:
+            continue
+        # mergeSchema : les tables d'historique créées avant l'ajout de la
+        # colonne `commande` l'acquièrent sans intervention.
         (
             dataframe.withColumn("_run_id", F.lit(run_id))
             .withColumn("_ingested_at", F.current_timestamp())
-            .write.mode("append")
+            .write.mode("append").option("mergeSchema", "true")
             .saveAsTable(f"{staging}.{name}")
-        )
-    if desadv_sales is not None:
-        (
-            desadv_sales.withColumn("_run_id", F.lit(run_id))
-            .withColumn("_ingested_at", F.current_timestamp())
-            .write.mode("append")
-            .saveAsTable(f"{staging}.desadv_vente_erp")
         )
 
     metrics = {
@@ -292,7 +348,8 @@ def main() -> None:
         "clients": clients.count(),
         "desadv_purchase": desadv_purchase.count(),
         "desadv_sales": desadv_sales.count() if desadv_sales is not None else 0,
-        "desadv_sales_colonne": colonne_vente or "(avis de vente non synchronisés)",
+        "commandes": commandes.count(),
+        "rattrapes": 0,
         "reconciled_changed": 0,
     }
     endpoint = resoudre_endpoint(workspace, args.pg_host, args.lakebase_endpoint)
@@ -304,6 +361,16 @@ def main() -> None:
         user=args.pg_user or identite_connexion(workspace),
     ) as connection:
         debut_achat, debut_vente = dates_debut_rapprochement(connection, args.pg_schema)
+        # Migration V005 (commandes) : tant qu'elle n'est pas jouée, le reste
+        # de la synchronisation fonctionne comme avant.
+        avec_commandes = (
+            table_presente(connection, args.pg_schema, "commandes", "commande")
+            and table_presente(connection, args.pg_schema, "base_desadv", "commande"))
+        if not avec_commandes:
+            logger.warning(
+                "Commandes non synchronisées : exécutez sql/migrations/"
+                "V005__commandes.sql dans l'éditeur SQL Lakebase.")
+            metrics["commandes"] = 0
         try:
             with connection.transaction(), connection.cursor() as cursor:
                 cursor.execute(
@@ -355,10 +422,13 @@ def main() -> None:
                 desadv_sql = (
                     f"INSERT INTO {args.pg_schema}.base_desadv "
                     "(numero_bl, nom_fournisseur, sens, issuedatetime, integrationdate, "
-                    "statut_edi, source_donnee, source_key, actif, last_seen_at, payload_hash) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, 'ERP', %s, true, %s, %s) "
-                    "ON CONFLICT (numero_bl, sens) DO UPDATE SET "
-                    "nom_fournisseur = EXCLUDED.nom_fournisseur, "
+                    "statut_edi, source_donnee, source_key, actif, last_seen_at, payload_hash"
+                    + (", commande) " if avec_commandes else ") ")
+                    + "VALUES (%s, %s, %s, %s, %s, %s, 'ERP', %s, true, %s, %s"
+                    + (", %s) " if avec_commandes else ") ")
+                    + "ON CONFLICT (numero_bl, sens) DO UPDATE SET "
+                    + ("commande = EXCLUDED.commande, " if avec_commandes else "")
+                    + "nom_fournisseur = EXCLUDED.nom_fournisseur, "
                     "issuedatetime = EXCLUDED.issuedatetime, "
                     "integrationdate = EXCLUDED.integrationdate, "
                     "statut_edi = EXCLUDED.statut_edi, source_donnee = 'ERP', "
@@ -388,12 +458,36 @@ def main() -> None:
                                 row.issuedatetime,
                                 row.integrationdate,
                                 row.statut_edi,
+                                row.commande,
                             ),
-                        )
+                        ) + ((row.commande,) if avec_commandes else ())
                         for row in dataframe.toLocalIterator()
                     )
                     for batch in batches(rows):
                         cursor.executemany(desadv_sql, batch)
+
+                # --- Commandes d'achat et de vente -----------------------------
+                if avec_commandes:
+                    commande_sql = (
+                        f"INSERT INTO {args.pg_schema}.commandes "
+                        "(sens, commande, commande_longue, tiers_source_key, actif, "
+                        "last_seen_at) VALUES (%s, %s, %s, %s, true, %s) "
+                        "ON CONFLICT (sens, commande) DO UPDATE SET "
+                        "commande_longue = EXCLUDED.commande_longue, "
+                        "tiers_source_key = EXCLUDED.tiers_source_key, actif = true, "
+                        "last_seen_at = EXCLUDED.last_seen_at"
+                    )
+                    rows = (
+                        (row.sens, row.commande, row.commande_longue,
+                         row.tiers_source_key, started_at)
+                        for row in commandes.toLocalIterator()
+                    )
+                    for batch in batches(rows):
+                        cursor.executemany(commande_sql, batch)
+                    if metrics["commandes"] > 0:
+                        cursor.execute(
+                            f"UPDATE {args.pg_schema}.commandes SET actif = false "
+                            "WHERE actif = true AND last_seen_at < %s", (started_at,))
 
                 cursor.execute(
                     f"UPDATE {args.pg_schema}.base_tiers SET actif = false, modifie_le = now() "
@@ -475,6 +569,29 @@ def main() -> None:
                     (run_id, started_at, str(exc)[:4000]),
                 )
             raise
+
+    rattraper(args, workspace)
+
+
+def rattraper(args, workspace) -> None:
+    """Crée les BL des scans « à valider » dont l'avis d'expédition vient
+    d'arriver. C'est ici, juste après la synchronisation, que le rattrapage a
+    le plus de chances d'aboutir ; le job de traitement le refait à chaque
+    passage. Un échec ne remet pas en cause la synchronisation, déjà validée."""
+    try:
+        preparer_bl_core(workspace, pg_host=args.pg_host,
+                         pg_database=args.pg_database, pg_schema=args.pg_schema,
+                         lakebase_endpoint=args.lakebase_endpoint,
+                         pg_user=args.pg_user, application="bldemat-sync")
+        from bl_core import parametres as reglages
+        from bl_core import pipeline
+
+        reglages.appliquer()
+        bilan = pipeline.rattraper_validations()
+        logger.info("Rattrapage des scans à valider : %s", json_metrics(**bilan))
+    except Exception:
+        logger.exception("Rattrapage des scans à valider impossible "
+                         "(la synchronisation, elle, est terminée)")
 
 
 if __name__ == "__main__":

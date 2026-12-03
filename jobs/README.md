@@ -120,7 +120,25 @@ actif.
 | `catalogue_staging` | `emotors_data_champions` |
 | `schema_staging` | `bl_scan_staging` |
 | `sales_desadv_enabled` | `true` — les avis d'expédition **vente** sont synchronisés ; `false` pour les désactiver |
-| `sales_order_column` | vide — colonne de `siledi_item_line` qui porte le numéro de commande de **vente**. Laissé vide, le job essaie `orderid` puis `custordernum` et retient celle dont les valeurs retrouvent des `sales_table.salesid` (le log indique laquelle, avec les décomptes). À renseigner seulement pour imposer une autre colonne. Si aucune ne convient, les avis de vente sont ignorés et le reste est synchronisé. |
+
+Ce que le job lit dans l'ERP (fonction `lire_erp`) :
+
+| Donnée | Règle |
+|---|---|
+| **Fournisseurs** | Ceux des commandes ouvertes (`purchid` en `CO-…`), plus ceux des commandes ponctuelles portant au moins une ligne d'article de production (`purch_line.itemid` en `P-00…`). Un seul libellé par fournisseur, stable d'une exécution à l'autre. |
+| **Clients** | Ceux de `sales_table`. |
+| **Avis d'expédition achat** | Messages `DespatchAdvice-Purchase`, numéro de BL dans `documentreference1`, commande dans `siledi_item_line.purchordernum`. **Commandes ouvertes uniquement** : l'ERP n'en émet pas pour les autres. |
+| **Avis d'expédition vente** | Messages `DespatchAdvice-Sales`. `documentreference1` est vide pour eux : le numéro de BL est **`documentid`**. La ligne EDI ne porte pas la commande de vente : elle est retrouvée par `inventtransid` → `sales_line.inventtransid` → `sales_table.salesid`. |
+| **Commandes** | `purchid` et sa forme longue `npeorderref` (achat), `salesid` (vente), avec le compte du tiers. Chargées dans la table `commandes` (migration `V005`). |
+
+Si une table ou une colonne attendue manque (`sales_line`, `purch_line`,
+`documentid`…), le job le signale dans son journal et synchronise le reste. Les
+tables d'historique du schéma de staging acquièrent seules la nouvelle colonne
+`commande` (`mergeSchema`).
+
+En fin d'exécution, le job **rattrape les scans à valider** dont l'avis
+d'expédition vient d'arriver (GUIDE §3.8). Un échec du rattrapage est
+journalisé et ne remet pas en cause la synchronisation.
 
 Ce job est le **carburant de l'automatisation** : sans DESADV à jour, la voie de
 confiance maximale ne se déclenche jamais et tous les scans partent en

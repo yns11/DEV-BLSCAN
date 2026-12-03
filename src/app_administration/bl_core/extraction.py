@@ -29,7 +29,7 @@ logger = logging.getLogger("bl.extraction")
 endpoint_configure = llm.endpoint_configure
 
 # Champs que le modèle doit renvoyer (toujours des chaînes, vides si absents).
-CHAMPS_ATTENDUS = ["numero_bl", "code_tiers", "tiers", "adresse", "date"]
+CHAMPS_ATTENDUS = ["numero_bl", "code_tiers", "tiers", "adresse", "date", "commande"]
 
 # Nombre max de lignes de référentiel injectées dans le contexte (coût tokens).
 MAX_CONTEXTE = 400
@@ -52,14 +52,41 @@ class Referentiel:
       (ex. « S-001234 : ACME SARL »).
     - ``bls_pour_tiers(nom)`` : numéros de BL (DESADV) connus pour ce tiers.
     - ``adresses`` : adresse de site par tiers, si disponible (évolution
-      future du référentiel — utilisée dès qu'elle est renseignée)."""
+      future du référentiel — utilisée dès qu'elle est renseignée).
+    - ``commande_connue(texte)`` : commande de l'ERP correspondant au numéro
+      lu (`{commande, tiers}`), ou None.
+    - ``bls_pour_commande(commande)`` : numéros de BL (DESADV) annoncés pour
+      cette commande."""
 
     def __init__(self, tiers: Optional[list] = None,
                  bls_pour_tiers: Optional[Callable[[str], list]] = None,
-                 adresses: Optional[dict] = None) -> None:
+                 adresses: Optional[dict] = None,
+                 commande_connue: Optional[Callable[[str], Optional[dict]]] = None,
+                 bls_pour_commande: Optional[Callable[[str], list]] = None) -> None:
         self.tiers = list(tiers or [])
         self._bls = bls_pour_tiers
         self.adresses = dict(adresses) if adresses else {}
+        self._commande = commande_connue
+        self._bls_commande = bls_pour_commande
+
+    def commande(self, texte: str) -> Optional[dict]:
+        """Commande de l'ERP reconnue dans le numéro lu, ou None."""
+        if not self._commande or not (texte or "").strip():
+            return None
+        try:
+            return self._commande(texte) or None
+        except Exception as e:  # ne jamais bloquer l'extraction pour ça
+            logger.warning("Commande « %s » non vérifiable : %s", texte, e)
+            return None
+
+    def bls_pour_commande(self, commande: str) -> list:
+        if not self._bls_commande or not commande:
+            return []
+        try:
+            return list(self._bls_commande(commande) or [])
+        except Exception as e:
+            logger.warning("BLs de la commande « %s » indisponibles : %s", commande, e)
+            return []
 
     def bls_pour_tiers(self, nom: str) -> list:
         if not self._bls or not nom:
@@ -76,7 +103,15 @@ class Referentiel:
 # ---------------------------------------------------------------------------
 def _prompt(tiers_libelle: str, contexte: Optional[dict] = None) -> str:
     t = tiers_libelle.lower()
-    prefixe_code = "C-000000" if t.startswith("client") else "S-000000"
+    vente = t.startswith("client")
+    prefixe_code = "C-000000" if vente else "S-000000"
+    if vente:
+        formats_commande = ("notre commande de vente, de la forme "
+                            "« NPEM-000123 » ou « PCO-000012 »")
+    else:
+        formats_commande = (
+            "la commande d'achat passée au fournisseur, de la forme "
+            "« CO-000123 », « PO-1026035228 » ou six chiffres « 035228 »")
     base = (
         "Tu es un assistant logistique qui lit des bordereaux de livraison (BL) "
         "photographiés. Les images fournies sont les PAGES d'un même BL : "
@@ -94,7 +129,12 @@ def _prompt(tiers_libelle: str, contexte: Optional[dict] = None) -> str:
         "apparaît ;\n"
         f'- "adresse" : l\'adresse du site du {t} si elle figure, sinon "" ;\n'
         '- "date" : UNIQUEMENT si une date de réception/livraison est écrite À LA '
-        'MAIN, au format AAAA-MM-JJ ; ignore les dates imprimées ; sinon "".\n'
+        'MAIN, au format AAAA-MM-JJ ; ignore les dates imprimées ; sinon "" ;\n'
+        f'- "commande" : le numéro de commande auquel le BL se rapporte — '
+        f"{formats_commande} (mentions « commande », « votre commande », "
+        "« PO », « order », « Bestellung »). Recopie-le tel qu'il est écrit. "
+        "Ce n'est NI le numéro du BL, NI un numéro de facture, de colis ou "
+        'd\'article ; sinon "".\n'
         "Si une information est absente ou illisible, mets une chaîne vide."
     )
     return base + _bloc_contexte(contexte, t)
@@ -270,6 +310,21 @@ def extraire_infos_bl(images: Images, tiers_libelle: str = "fournisseur",
 
         tiers_opt, fiab = rapprocher_tiers(
             infos.get("code_tiers"), infos.get("tiers"), referentiel.tiers)
+
+        # La commande, si l'ERP la connaît, désigne son tiers : inutile de
+        # soumettre toute la liste des tiers au modèle. Et ses avis
+        # d'expédition sont la liste la plus courte où chercher le numéro.
+        commande = referentiel.commande(infos.get("commande"))
+        if commande:
+            infos["commande"] = commande["commande"]      # forme de l'ERP
+            if fiab == "aucun" and commande.get("tiers") in referentiel.tiers:
+                tiers_opt, fiab = commande["tiers"], "commande"
+            bl_opt = rapprocher_bl(
+                infos.get("numero_bl"),
+                referentiel.bls_pour_commande(commande["commande"]))
+            if bl_opt:
+                infos["numero_bl"] = bl_opt
+                break
 
         # (iv) tiers non reconnu -> fournir la liste des tiers, une seule fois.
         if fiab == "aucun":

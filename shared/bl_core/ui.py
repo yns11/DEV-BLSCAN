@@ -245,6 +245,19 @@ def injecter_style() -> None:
             font-size:var(--bl-t-s); font-weight:700;
         }
 
+        /* Fenêtres de visualisation des pages (scan, BL) : elles prennent
+           presque tout l'écran, en largeur comme en hauteur. Seules les
+           fenêtres qui contiennent la visionneuse sont concernées. */
+        div[data-testid="stDialog"] div[role="dialog"]:has(iframe[title*="bl_visionneuse"]) {
+            width: min(97vw, 1800px) !important;
+            max-width: none !important;
+            max-height: 98vh !important;
+            margin-top: 1vh !important; margin-bottom: 1vh !important;
+        }
+        div[data-testid="stDialog"]:has(iframe[title*="bl_visionneuse"]) > div:first-child {
+            padding-top: 0 !important; padding-bottom: 0 !important;
+        }
+
         @media (max-width: 720px) {
             [data-testid="stAppViewContainer"] .block-container,
             [data-testid="stMainBlockContainer"] { padding: 1rem .9rem 5rem; }
@@ -432,7 +445,9 @@ _composant_visionneuse = components.declare_component(
 def visionneuse_images(pages: list[bytes], titre: str, hauteur: int = 620,
                        etiquettes: list[str] | None = None,
                        avec_impression: bool = True,
-                       cle: str | None = None) -> dict[int, int]:
+                       cle: str | None = None,
+                       reserve: int | None = None,
+                       ajustement: str = "largeur") -> dict[int, int]:
     """Visionneuse de pages : zoom, ajustement à la LARGEUR ou à la HAUTEUR,
     rotation page par page (ou de toutes les pages), impression et
     téléchargement.
@@ -442,6 +457,14 @@ def visionneuse_images(pages: list[bytes], titre: str, hauteur: int = 620,
     `{index de page: angle horaire}` pour les pages pivotées (dictionnaire vide
     sinon), ce qui permet d'ENREGISTRER le BL dans le sens choisi
     (`scan_pdf.appliquer_rotations`).
+
+    `hauteur` est la hauteur minimale, en pixels. `reserve` demande à la
+    visionneuse d'occuper TOUTE la hauteur de la fenêtre du navigateur, moins
+    cette réserve en pixels (ce que prennent le titre et les boutons autour) :
+    elle grandit avec l'écran et suit le redimensionnement de la fenêtre.
+
+    `ajustement` est le mode à l'ouverture : « largeur » (lecture du détail)
+    ou « hauteur » (pages entières, rangées côte à côte si la place le permet).
 
     `etiquettes` remplace le libellé « Page i / n ». `avec_impression=False`
     retire l'impression et le téléchargement. `cle` identifie la visionneuse
@@ -455,7 +478,8 @@ def visionneuse_images(pages: list[bytes], titre: str, hauteur: int = 620,
         empreinte.update(hashlib.sha1(page).digest())
     jeton = empreinte.hexdigest()
     valeur = _composant_visionneuse(
-        titre=titre, hauteur=hauteur, avec_impression=avec_impression,
+        titre=titre, hauteur=hauteur, reserve=reserve, ajustement=ajustement,
+        avec_impression=avec_impression,
         etiquettes=list(etiquettes or []), jeton=jeton,
         pages=[base64.b64encode(page).decode("ascii") for page in pages],
         key=cle or f"visionneuse_{jeton}", default=None)

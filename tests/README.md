@@ -18,11 +18,11 @@ n'importe quel clone.
 | `test_scan_graph.py` | Le **client Microsoft Graph** : jeton mis en cache, indices de diagnostic sur les codes AADSTS, dégradation en trois paliers devant `InefficientFilter`, tri chronologique côté client, relance sur 429 mais pas sur 403. |
 | `test_scan_app.py` | Les **écrans** (Streamlit AppTest) : file de validation, pré-remplissage depuis l'extraction déjà faite, supervision du pipeline, alerte de pipeline muet. |
 | `test_scan_pipeline_releve.py` | La **relève de la boîte**, telle que l'exécutent le job et le bouton de l'application : sens du flux, pièces refusées (faux PDF, trop de pages, pas de PDF), liste blanche, rangement des messages, idempotence. |
-| `test_scan_sync_erp.py` | **« Actualiser les avis d'expédition »** : le job de synchronisation est retrouvé par son nom ou son identifiant, lancé, puis suivi ; les refus de Databricks sont expliqués. |
+| `test_scan_sync_erp.py` | **« Actualiser les avis d'expédition »** : le job de synchronisation est retrouvé par son nom ou son identifiant, lancé, puis suivi ; les refus de Databricks sont expliqués. Et la **lecture de l'ERP sur un vrai moteur Spark**, avec un faux ERP aux normes de nommage : fournisseurs, avis d'achat des seules commandes ouvertes, avis de vente par `documentid` et `sales_line`, commandes, ERP incomplet. Ces derniers sont ignorés si `pyspark` n'est pas installé. |
 | `test_scan_segmentation.py` | Le **découpage d'un scan en bordereaux**, cas par cas : lot de référence (3 pages, 2 pages + lettre de voiture, 5 pages), pages sans numéro, BL consécutifs à un caractère près, pile mélangée, exemplaires en double, annexe en tête, corrections d'un gestionnaire. |
 | `test_scan_lots_job.py` | Le **sort d'un scan** dans le job : un seul BL traité comme avant, lot sûr réparti en scans fils analysés dans la même exécution, lot douteux envoyé à un gestionnaire, annexes exclues de la lecture. |
 | `test_scan_lots_pdf.py` | Les **opérations PDF** : extraire les pages d'un groupe, reconnaître un verso vide — sans jamais écarter une page qui ne porte qu'un mot manuscrit. |
-| `test_scan_lots_base.py` | Un lot **sur une vraie base** : migrations, contraintes, clés d'idempotence, création des BL et de leurs pages. Seul le modèle est simulé. |
+| `test_scan_lots_base.py` | **Sur une vraie base** : un lot de bout en bout (migrations, contraintes, clés d'idempotence, création des BL et de leurs pages), le **rattrapage** d'un scan à l'arrivée de son avis d'expédition, et la **commande** (reconnaissance sous ses deux formes, tiers déduit, écarts de rapprochement). Seul le modèle est simulé. |
 | `test_scan_jobs_sans_streamlit.py` | Garde-fou : **aucun job ne doit importer un module qui exige Streamlit**, absent des environnements de tâche. Les imports sont relus dans les sources et rejoués Streamlit neutralisé. |
 | `test_scan_manifeste.py` | Garde-fou : le **contrôle de cohérence de `bl_core`** au démarrage des jobs, et la validité du manifeste lui-même. |
 
@@ -45,12 +45,15 @@ nommé `bl_core` : les lancer dans la **même** session pytest ferait gagner un
 
 Les doublures ne prouvent rien sur le SQL. `test_scan_lots_base.py` joue le vrai
 `repository` contre PostgreSQL, sur une base **jetable** dont le nom contient
-« test », migrations V001 et V002 exécutées :
+« test », migrations V001 à V005 exécutées :
 
 ```bash
 createdb bltest
 psql -d bltest -f sql/migrations/V001__baseline_scan.sql
 psql -d bltest -f sql/migrations/V002__scans_multi_bl.sql
+psql -d bltest -f sql/migrations/V003__parametres.sql
+psql -d bltest -f sql/migrations/V004__retrait_pla.sql
+psql -d bltest -f sql/migrations/V005__commandes.sql
 BL_TEST_DSN="host=127.0.0.1 dbname=bltest user=postgres" python -m pytest tests -q
 ```
 

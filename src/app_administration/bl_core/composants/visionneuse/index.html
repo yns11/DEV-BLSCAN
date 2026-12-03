@@ -39,6 +39,13 @@
     padding: 14px; text-align: center;
   }
   .page { margin: 0 auto 18px; display: block; }
+  /* Ajustées à la hauteur, les pages se rangent côte à côte : une fenêtre
+     large en montre plusieurs, entières, d'un seul regard. */
+  .scene.cote-a-cote {
+    display: flex; flex-wrap: wrap; justify-content: center;
+    align-content: flex-start; gap: 0 22px;
+  }
+  .scene.cote-a-cote .page { margin: 0 0 18px; }
   .page figcaption {
     display: flex; justify-content: center; gap: 8px; align-items: center;
     color: #C9D6E4; font-size: 0.85rem; margin-bottom: 6px; flex-wrap: wrap;
@@ -101,6 +108,7 @@
       const marque = cadre.parentElement.querySelector('.tournee');
       marque.textContent = angle ? '↻ ' + angle + '°' : '';
     });
+    scene.classList.toggle('cote-a-cote', mode === 'hauteur');
     document.getElementById('pct').textContent = Math.round(zoom) + ' %';
     document.getElementById('largeur').classList.toggle('actif', mode === 'largeur' && zoom === 100);
     document.getElementById('hauteur').classList.toggle('actif', mode === 'hauteur' && zoom === 100);
@@ -125,7 +133,8 @@
   }
 
   function construire(args) {
-    jeton = args.jeton; titre = args.titre || ''; rotations = {}; mode = 'largeur'; zoom = 100;
+    jeton = args.jeton; titre = args.titre || ''; rotations = {}; zoom = 100;
+    mode = args.ajustement === 'hauteur' ? 'hauteur' : 'largeur';
     document.getElementById('titre').textContent = '🖼️ ' + titre;
     document.getElementById('imprimer').style.display = args.avec_impression ? '' : 'none';
     scene.innerHTML = ''; images = [];
@@ -156,13 +165,39 @@
     });
   }
 
-  function rendre(args) {
-    const hauteur = args.hauteur || 620;
+  // Hauteur de la fenêtre du navigateur. Le cadre du composant est servi par
+  // l'application elle-même : la fenêtre parente est lisible. À défaut, on se
+  // rabat sur la hauteur de l'écran.
+  function hauteurFenetre() {
+    try { if (window.parent && window.parent.innerHeight) { return window.parent.innerHeight; } }
+    catch (e) { /* cadre isolé : repli ci-dessous */ }
+    return (window.screen && window.screen.availHeight) ? window.screen.availHeight - 120 : 0;
+  }
+
+  // `hauteur` est un minimum ; `reserve` (si fourni) demande d'occuper toute
+  // la hauteur de la fenêtre moins cette réserve, prise par ce qui entoure la
+  // visionneuse (titre, boutons…).
+  let derniersArgs = null;
+  function dimensionner() {
+    if (!derniersArgs) { return; }
+    let hauteur = derniersArgs.hauteur || 620;
+    if (derniersArgs.reserve !== null && derniersArgs.reserve !== undefined) {
+      hauteur = Math.max(hauteur, hauteurFenetre() - derniersArgs.reserve);
+    }
+    hauteur = Math.round(hauteur);
     scene.style.height = (hauteur - document.querySelector('.barre').offsetHeight - 2) + 'px';
     envoyer('streamlit:setFrameHeight', { height: hauteur });
-    if (args.jeton !== jeton) { construire(args); }   // même document : on garde zoom et rotations
     disposer();
   }
+
+  function rendre(args) {
+    derniersArgs = args;
+    if (args.jeton !== jeton) { construire(args); }   // même document : on garde zoom et rotations
+    dimensionner();
+  }
+
+  // La fenêtre change de taille : la visionneuse suit.
+  try { window.parent.addEventListener('resize', dimensionner); } catch (e) { /* cadre isolé */ }
 
   document.getElementById('moins').addEventListener('click', function () { zoom = Math.max(25, zoom - 15); disposer(); });
   document.getElementById('plus').addEventListener('click', function () { zoom = Math.min(400, zoom + 15); disposer(); });

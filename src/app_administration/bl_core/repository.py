@@ -10,6 +10,8 @@ import hashlib
 import json
 import logging
 import os
+import re
+import time
 import uuid
 from typing import Optional
 from zoneinfo import ZoneInfo
@@ -20,7 +22,7 @@ import psycopg
 from . import database
 from .cache import cache_lecture
 from .config import get_settings
-from .validation import normalize_bl_number
+from .validation import avis_attendu, norme_commande, normalize_bl_number  # noqa: F401
 
 logger = logging.getLogger("bl.repository")
 
@@ -42,6 +44,10 @@ TYPES_VENTE = [TYPE_EXPEDITION, TYPE_ARCHIVAGE_EXPEDITION]    # tiers = client
 CHAMP_DATE_OPERATION = "date_reception"   # date métier (réception/expédition)
 CHAMP_DATE_SAISIE = "saisie_le"           # date d'enregistrement dans l'outil
 CHAMPS_DATE = (CHAMP_DATE_OPERATION, CHAMP_DATE_SAISIE)
+
+# Origine d'un BL créé par le pipeline APRÈS coup : le scan attendait une
+# validation faute d'avis d'expédition, et l'avis est arrivé depuis.
+ORIGINE_RATTRAPE = "SCAN_RATTRAPE"
 
 SENS_ACHAT = "ACHAT"
 SENS_VENTE = "VENTE"
@@ -216,6 +222,149 @@ def bls_desadv_pour_tiers(tiers: str, sens: str, limite: int = 200) -> list[str]
 
 
 # ---------------------------------------------------------------------------
+# Commandes de l'ERP (table `commandes`, migration V005)
+# ---------------------------------------------------------------------------
+_SCHEMA_COMMANDES = {"ok": False, "verifie": 0.0}
+
+
+def commandes_disponibles() -> bool:
+    """True si la migration V005 a été jouée (table `commandes`, colonne
+    `commande` des BL et des avis d'expédition).
+
+    Tant qu'elle ne l'est pas, tout ce qui touche à la commande est neutralisé
+    — l'application et les jobs continuent de fonctionner comme avant. Un
+    résultat positif est définitif ; un résultat négatif est revérifié au plus
+    une fois par minute."""
+    if _SCHEMA_COMMANDES["ok"]:
+        return True
+    if time.monotonic() - _SCHEMA_COMMANDES["verifie"] < 60 and _SCHEMA_COMMANDES["verifie"]:
+        return False
+    s = get_settings()
+    try:
+        for table in ("suivi_bl", "base_desadv", "commandes"):
+            _run(f"SELECT commande FROM {s.pg_schema}.{table} LIMIT 0", fetch=True)
+    except Exception:
+        _SCHEMA_COMMANDES["verifie"] = time.monotonic()
+        return False
+    _SCHEMA_COMMANDES["ok"] = True
+    return True
+
+
+def _col_commande(alias: str = "") -> str:
+    """Colonne `commande` dans un SELECT, ou NULL tant que V005 manque."""
+    return f"{alias}commande" if commandes_disponibles() else "NULL::text"
+
+
+_NORME_SQL = "regexp_replace(upper({col}), '[^A-Z0-9]', '', 'g')"
+
+
+@cache_lecture(ttl=300)
+def chercher_commande(texte: str, sens: str) -> Optional[dict]:
+    """Commande de l'ERP correspondant à un numéro lu ou saisi, ou None.
+
+    La comparaison ignore la casse et les séparateurs, et accepte la forme
+    courte (« 035228 », « CO-000012 », « NPEM-000062 ») comme la forme longue
+    imprimée sur les documents (« PO-1026035228 », avec ou sans « PO »).
+    Renvoie `{commande, commande_longue, tiers}` : `commande` est
+    l'identifiant court de l'ERP, `tiers` le libellé du référentiel (None si
+    le tiers de la commande n'y figure pas)."""
+    cle = norme_commande(texte)
+    if len(cle) < 4 or not commandes_disponibles():
+        return None
+    s = get_settings()
+    type_tiers = TIERS_CLIENT if sens == SENS_VENTE else TIERS_FOURNISSEUR
+    courte = _NORME_SQL.format(col="c.commande")
+    longue = _NORME_SQL.format(col="c.commande_longue")
+    df = _run(
+        f"SELECT c.commande, c.commande_longue, t.name AS tiers "
+        f"FROM {s.pg_schema}.commandes c "
+        f"LEFT JOIN {s.pg_schema}.base_tiers t "
+        "  ON t.source_key = c.tiers_source_key AND t.type_tiers = %(tt)s "
+        " AND t.actif = true "
+        "WHERE c.sens = %(sens)s AND c.actif = true "
+        f"  AND ({courte} = %(cle)s OR {longue} = %(cle)s "
+        f"       OR regexp_replace({longue}, '^PO', '') = %(sans_po)s) "
+        f"ORDER BY ({courte} = %(cle)s) DESC, ({longue} = %(cle)s) DESC, c.commande "
+        "LIMIT 1",
+        params={"sens": sens, "tt": type_tiers, "cle": cle,
+                "sans_po": re.sub(r"^PO", "", cle)}, fetch=True)
+    if df is None or df.empty:
+        return None
+    ligne = df.iloc[0]
+    return {"commande": str(ligne["commande"]),
+            "commande_longue": (str(ligne["commande_longue"])
+                                if pd.notna(ligne["commande_longue"]) else ""),
+            "tiers": str(ligne["tiers"]) if pd.notna(ligne["tiers"]) else None}
+
+
+@cache_lecture(ttl=300)
+def commande_du_desadv(numero_bl: str, sens: str) -> str:
+    """Commande annoncée par l'avis d'expédition de ce numéro, ou ""."""
+    if not numero_bl or not commandes_disponibles():
+        return ""
+    s = get_settings()
+    depuis, p_depuis = _desadv_depuis(sens)
+    df = _run(
+        f"SELECT commande FROM {s.pg_schema}.base_desadv "
+        "WHERE upper(numero_bl) = upper(%(num)s) AND sens = %(sens)s "
+        f"AND actif = true{depuis} LIMIT 1",
+        params={"num": numero_bl, "sens": sens, **p_depuis}, fetch=True)
+    if df is None or df.empty or pd.isna(df["commande"].iloc[0]):
+        return ""
+    return str(df["commande"].iloc[0])
+
+
+@cache_lecture(ttl=300)
+def bls_desadv_pour_commande(commande: str, sens: str, limite: int = 200) -> list[str]:
+    """Numéros de BL annoncés (avis d'expédition) pour une commande de l'ERP,
+    les plus récents d'abord. Bien plus précis que la liste par tiers pour
+    retrouver un numéro de BL mal lu."""
+    if not commande or not commandes_disponibles():
+        return []
+    s = get_settings()
+    depuis, p_depuis = _desadv_depuis(sens)
+    df = _run(
+        f"SELECT numero_bl FROM {s.pg_schema}.base_desadv "
+        f"WHERE upper(commande) = upper(%(c)s) AND sens = %(sens)s "
+        f"AND actif = true{depuis} "
+        "ORDER BY integrationdate DESC NULLS LAST, numero_bl LIMIT %(lim)s",
+        params={"c": commande, "sens": sens, "lim": limite, **p_depuis}, fetch=True)
+    return df["numero_bl"].tolist() if df is not None and not df.empty else []
+
+
+def lire_commandes(sens: str = "", texte: str = "", tiers: str = "",
+                   limite: int = 2000) -> pd.DataFrame:
+    """Commandes connues de l'ERP (consultation). `texte` cherche dans la
+    forme courte et la forme longue ; `tiers` dans le libellé du tiers."""
+    colonnes = ["sens", "commande", "commande_longue", "tiers", "last_seen_at"]
+    if not commandes_disponibles():
+        return pd.DataFrame(columns=colonnes)
+    s = get_settings()
+    conditions, params = ["c.actif = true"], {"lim": limite}
+    if sens:
+        conditions.append("c.sens = %(sens)s")
+        params["sens"] = sens
+    if texte:
+        conditions.append("(lower(c.commande) LIKE %(txt)s "
+                          "OR lower(c.commande_longue) LIKE %(txt)s)")
+        params["txt"] = f"%{texte.lower()}%"
+    if tiers:
+        conditions.append("lower(COALESCE(t.name, c.tiers_source_key)) LIKE %(tiers)s")
+        params["tiers"] = f"%{tiers.lower()}%"
+    df = _run(
+        f"SELECT c.sens, c.commande, c.commande_longue, "
+        f"       COALESCE(t.name, c.tiers_source_key) AS tiers, c.last_seen_at "
+        f"FROM {s.pg_schema}.commandes c "
+        f"LEFT JOIN {s.pg_schema}.base_tiers t "
+        "  ON t.source_key = c.tiers_source_key AND t.actif = true "
+        " AND t.type_tiers = CASE c.sens WHEN 'VENTE' THEN 'CLIENT' "
+        "                                ELSE 'FOURNISSEUR' END "
+        f"WHERE {' AND '.join(conditions)} "
+        "ORDER BY c.sens, c.commande DESC LIMIT %(lim)s", params=params, fetch=True)
+    return df if df is not None else pd.DataFrame(columns=colonnes)
+
+
+# ---------------------------------------------------------------------------
 # Réglages modifiables depuis l'application (table `parametres`, V003)
 # ---------------------------------------------------------------------------
 @cache_lecture(ttl=30)
@@ -296,6 +445,9 @@ def vider_caches_referentiels() -> None:
     lister_gestionnaires.clear()
     fournisseur_pour_bl.clear()
     bls_desadv_pour_tiers.clear()
+    chercher_commande.clear()
+    commande_du_desadv.clear()
+    bls_desadv_pour_commande.clear()
     # roles_utilisateur n'est pas mis en cache (autorisation toujours fraîche).
 
 
@@ -453,10 +605,12 @@ def sauver_referentiel(nom: str, df_avant: pd.DataFrame, df_apres: pd.DataFrame,
 # ---------------------------------------------------------------------------
 def lire_desadv(sens: str, numero: str = "", fournisseur: str = "",
                 gestionnaire: str = "", date_min: Optional[datetime.date] = None,
-                date_max: Optional[datetime.date] = None) -> pd.DataFrame:
+                date_max: Optional[datetime.date] = None,
+                commande: str = "") -> pd.DataFrame:
     """Avis d'expédition d'un sens (ACHAT/VENTE), avec filtres numéro de BL,
-    tiers, gestionnaire (via portefeuille) et plage de dates d'intégration.
-    Renvoie numero_bl, nom_fournisseur, issuedatetime, integrationdate."""
+    tiers, gestionnaire (via portefeuille), commande et plage de dates
+    d'intégration. Renvoie numero_bl, nom_fournisseur, commande,
+    issuedatetime, integrationdate."""
     s = get_settings()
     conditions = ["sens = %(sens)s", "actif = true"]
     params: dict = {"sens": sens}
@@ -477,11 +631,15 @@ def lire_desadv(sens: str, numero: str = "", fournisseur: str = "",
     if date_max:
         conditions.append("integrationdate <= %(dmax)s")
         params["dmax"] = date_max
+    if commande and commandes_disponibles():
+        conditions.append("lower(commande) LIKE %(cmd)s")
+        params["cmd"] = f"%{commande.lower()}%"
     depuis, p_depuis = _desadv_depuis(sens)
     params.update(p_depuis)
     where = " AND ".join(conditions) + depuis
     return _run(
-        f"SELECT numero_bl, nom_fournisseur, issuedatetime, integrationdate "
+        f"SELECT numero_bl, nom_fournisseur, {_col_commande()} AS commande, "
+        "issuedatetime, integrationdate "
         f"FROM {s.pg_schema}.base_desadv WHERE {where} "
         "ORDER BY integrationdate DESC NULLS LAST, numero_bl",
         params=params, fetch=True)
@@ -1055,6 +1213,54 @@ def compteurs_file() -> dict:
     return {(str(l["sens"]), str(l["statut"])): int(l["n"]) for _, l in df.iterrows()}
 
 
+def prendre_scans_a_rattraper(sens: str, acteur: str, limite: int = 50,
+                              expiration_minutes: int = 60) -> list[int]:
+    """Réserve les scans « à valider » dont l'avis d'expédition est ARRIVÉ
+    depuis leur analyse, et renvoie leurs identifiants.
+
+    Un scan est retenu si le numéro de BL lu à l'analyse correspond
+    aujourd'hui à un avis d'expédition actif du même sens. Sont écartés : les
+    scans qu'un gestionnaire a ouverts (verrou non expiré), ceux dont le PDF a
+    été purgé et ceux qui ont déjà un BL. Les lots à découper ne sont pas
+    concernés (statut différent).
+
+    Les scans retenus sont verrouillés au nom de `acteur` dans la même
+    transaction (`FOR UPDATE SKIP LOCKED`) : deux exécutions simultanées ne
+    rattrapent jamais le même scan, et un gestionnaire ne peut pas l'ouvrir
+    pendant ce temps. L'appelant libère le verrou (`liberer_scan`) ou clôt le
+    scan."""
+    s = get_settings()
+    depuis, p_depuis = _desadv_depuis(sens, "d.")
+    with database.transaction() as tx:
+        candidats = tx.fetch_dataframe(
+            f"SELECT sc.id FROM {s.pg_schema}.scans_recus sc "
+            "WHERE sc.statut = 'A_VALIDER' AND sc.sens = %(sens)s "
+            "  AND sc.id_bl IS NULL AND length(sc.contenu) > 1 "
+            "  AND (sc.verrouille_par IS NULL "
+            "       OR sc.verrouille_le < now() - make_interval(mins => %(exp)s)) "
+            "  AND btrim(COALESCE(sc.extraction->>'numero_bl', '')) <> '' "
+            f"  AND EXISTS (SELECT 1 FROM {s.pg_schema}.base_desadv d "
+            "              WHERE upper(d.numero_bl) = "
+            "                    upper(btrim(sc.extraction->>'numero_bl')) "
+            f"                AND d.sens = sc.sens AND d.actif = true{depuis}) "
+            # Numéro déjà pris par un BL : la décision refuserait de toute
+            # façon, inutile de recharger le PDF à chaque passage.
+            f"  AND NOT EXISTS (SELECT 1 FROM {s.pg_schema}.suivi_bl b "
+            "                  WHERE upper(b.numero_bl) = "
+            "                        upper(btrim(sc.extraction->>'numero_bl')) "
+            "                    AND b.sens = sc.sens) "
+            "ORDER BY sc.recu_le LIMIT %(lim)s FOR UPDATE OF sc SKIP LOCKED",
+            {"sens": sens, "lim": limite, "exp": expiration_minutes, **p_depuis})
+        if candidats is None or candidats.empty:
+            return []
+        ids = [int(x) for x in candidats["id"].tolist()]
+        tx.execute(
+            f"UPDATE {s.pg_schema}.scans_recus "
+            "SET verrouille_par = %(u)s, verrouille_le = now() "
+            "WHERE id = ANY(%(ids)s)", {"ids": ids, "u": acteur})
+    return ids
+
+
 def remettre_en_file(scan_id: int, utilisateur: str) -> bool:
     """Renvoie un scan en erreur ou écarté dans la file d'analyse. Refusé si
     son PDF a été purgé ou s'il a déjà donné un BL. Renvoie True si fait."""
@@ -1160,7 +1366,8 @@ def numero_bl_disponible(numero_bl: str, type_operation: str) -> bool:
 def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
                          type_operation: str, utilisateur: str,
                          pages: list[bytes], origine: str,
-                         date_reception: Optional[datetime.date] = None) -> None:
+                         date_reception: Optional[datetime.date] = None,
+                         commande: str = "") -> None:
     """Crée un BL COMPLET avec toutes ses pages, **en une seule transaction**.
 
     Contrairement à la saisie interactive (insertion, puis pages, puis
@@ -1169,11 +1376,26 @@ def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
     existe entièrement, soit il n'existe pas du tout. Un BROUILLON sans pages
     laissé par un job interrompu polluerait durablement les indicateurs.
 
-    `origine` ∈ SCAN_AUTO (créé par le pipeline) | SCAN_VALIDE (après
-    validation humaine) | MANUEL. Lève ValueError si le numéro existe déjà.
+    `origine` ∈ SCAN_AUTO (créé par le pipeline) | SCAN_RATTRAPE (créé par le
+    pipeline une fois l'avis d'expédition arrivé) | SCAN_VALIDE (après
+    validation humaine) | MANUEL. `commande` est facultative. Lève ValueError
+    si le numéro existe déjà.
     """
     s = get_settings()
     numero_bl = normalize_bl_number(numero_bl)
+    avec_commande = commandes_disponibles()
+    commande = (commande or "").strip()[:60] or None
+    # Rapproché dès la création si un avis d'expédition porte déjà ce numéro
+    # (même règle que la synchronisation ERP, qui tient l'indicateur à jour
+    # ensuite) : un BL créé grâce à son avis n'attend pas la synchro suivante
+    # pour le montrer.
+    sens = sens_operation(type_operation)
+    depuis, p_depuis = _desadv_depuis(sens, "d.")
+    avis = (f"EXISTS (SELECT 1 FROM {s.pg_schema}.base_desadv d "
+            "WHERE upper(d.numero_bl) = upper(%(num)s) AND d.sens = %(sens)s "
+            f"AND d.actif = true{depuis})")
+    if origine == ORIGINE_RATTRAPE and not avec_commande:
+        origine = "SCAN_AUTO"          # la valeur n'existe qu'à partir de V005
     if not pages:
         raise ValueError("Un BL doit porter au moins une page scannée.")
     try:
@@ -1184,14 +1406,17 @@ def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
                   (id_bl, numero_bl, date_reception, nom_fournisseur,
                    saisie_par, saisie_le,
                    type_operation, est_supprime, source_donnee, document_statut,
-                   origine, version)
+                   origine, version, desadv_rapproche, desadv_rapproche_le
+                   {", commande" if avec_commande else ""})
                 VALUES
                   (%(id)s, %(num)s, %(dr)s, %(frs)s,
                    %(par)s, now(), %(op)s, false, 'MANUEL',
-                   'COMPLET', %(orig)s, 1)
+                   'COMPLET', %(orig)s, 1, {avis},
+                   CASE WHEN {avis} THEN now() END
+                   {", %(cmd)s" if avec_commande else ""})
                 """,
                 {"id": id_bl, "num": numero_bl, "dr": date_reception,
-                 "frs": nom_fournisseur,
+                 "frs": nom_fournisseur, "cmd": commande, "sens": sens, **p_depuis,
                  "par": utilisateur, "op": type_operation, "orig": origine})
             for index, image in enumerate(pages):
                 if len(image) > s.max_image_bytes:
@@ -1294,7 +1519,8 @@ def finaliser_bl(id_bl: str, nombre_pages: int, utilisateur: str) -> None:
 # ---------------------------------------------------------------------------
 def _conditions_bl(numero, fournisseur, types, date_min, date_max,
                    gestionnaire, inclure_supprimes, prefixe: str = "",
-                   champ_date: str = CHAMP_DATE_OPERATION) -> tuple[str, dict]:
+                   champ_date: str = CHAMP_DATE_OPERATION,
+                   commande: str = "") -> tuple[str, dict]:
     """Clause WHERE commune à la recherche paginée et aux statistiques KPI.
 
     `prefixe` (ex. 'b.') qualifie les colonnes de suivi_bl en cas de jointure.
@@ -1321,6 +1547,9 @@ def _conditions_bl(numero, fournisseur, types, date_min, date_max,
     if numero:
         conditions.append(f"lower({p}numero_bl) LIKE %(num)s")
         params["num"] = f"%{numero.lower()}%"
+    if commande and commandes_disponibles():
+        conditions.append(f"lower({p}commande) LIKE %(cmd)s")
+        params["cmd"] = f"%{commande.lower()}%"
     if champ_date not in CHAMPS_DATE:
         raise ValueError(f"champ_date invalide : {champ_date!r}.")
     if champ_date == CHAMP_DATE_SAISIE:
@@ -1344,12 +1573,12 @@ def _conditions_bl(numero, fournisseur, types, date_min, date_max,
 
 def stats_bl(numero="", fournisseur="", types=None, date_min=None, date_max=None,
              gestionnaire="", inclure_supprimes=False,
-             champ_date: str = CHAMP_DATE_OPERATION) -> dict:
+             champ_date: str = CHAMP_DATE_OPERATION, commande: str = "") -> dict:
     """KPI du périmètre filtré : nombre de BL et de pages jointes."""
     s = get_settings()
     where, params = _conditions_bl(numero, fournisseur, types, date_min, date_max,
                                    gestionnaire, inclure_supprimes,
-                                   champ_date=champ_date)
+                                   champ_date=champ_date, commande=commande)
     df = _run(
         f"""
         SELECT COUNT(*) AS total
@@ -1357,7 +1586,8 @@ def stats_bl(numero="", fournisseur="", types=None, date_min=None, date_max=None
         """,
         params=params, fetch=True)
     where_b, params_b = _conditions_bl(numero, fournisseur, types, date_min, date_max,
-                                       gestionnaire, inclure_supprimes, prefixe="b.")
+                                       gestionnaire, inclure_supprimes, prefixe="b.",
+                                       champ_date=champ_date, commande=commande)
     df_pages = _run(
         f"SELECT COUNT(*) AS n FROM {s.pg_schema}.pieces_jointes_bl p "
         f"JOIN {s.pg_schema}.suivi_bl b ON b.id_bl = p.id_bl WHERE {where_b}",
@@ -1380,6 +1610,7 @@ def rechercher_bl(
     page: int = 1,
     page_size: int = 50,
     champ_date: str = CHAMP_DATE_OPERATION,
+    commande: str = "",
 ) -> tuple[pd.DataFrame, int]:
     """Recherche multicritère insensible à la casse, paginée (50 par défaut).
     `types` restreint aux types d'opération donnés (vue achat / vue vente) ;
@@ -1389,7 +1620,7 @@ def rechercher_bl(
     s = get_settings()
     where, params = _conditions_bl(numero, fournisseur, types, date_min, date_max,
                                    gestionnaire, inclure_supprimes,
-                                   champ_date=champ_date)
+                                   champ_date=champ_date, commande=commande)
 
     df_total = _run(
         f"SELECT COUNT(*) AS n FROM {s.pg_schema}.suivi_bl WHERE {where}", params=params, fetch=True
@@ -1402,7 +1633,7 @@ def rechercher_bl(
     df = _run(
         f"""
         SELECT id_bl, numero_bl, date_reception, nom_fournisseur, sens,
-               saisie_par, saisie_le, modifie_par, modifie_le,
+               {_col_commande()} AS commande, saisie_par, saisie_le, modifie_par, modifie_le,
                type_operation, origine, est_supprime, desadv_rapproche, version
         FROM {s.pg_schema}.suivi_bl
         WHERE {where}
@@ -1482,7 +1713,7 @@ def telecharger_photo(id_photo: str) -> bytes:
 # ---------------------------------------------------------------------------
 # Mise à jour / suppression logique (app Administration)
 # ---------------------------------------------------------------------------
-CHAMPS_MODIFIABLES = {"numero_bl", "date_reception", "nom_fournisseur"}
+CHAMPS_MODIFIABLES = {"numero_bl", "date_reception", "nom_fournisseur", "commande"}
 
 
 def mettre_a_jour_bl(
@@ -1494,6 +1725,11 @@ def mettre_a_jour_bl(
     """UPDATE des seuls champs autorisés (liste blanche), avec traçabilité et
     audit champ par champ. Lève ValueError si le numéro de BL est déjà pris."""
     a_modifier = {k: v for k, v in champs.items() if k in CHAMPS_MODIFIABLES}
+    if "commande" in a_modifier:
+        if commandes_disponibles():
+            a_modifier["commande"] = str(a_modifier["commande"] or "").strip()[:60] or None
+        else:
+            del a_modifier["commande"]
     if not a_modifier:
         return
     s = get_settings()
@@ -1648,11 +1884,17 @@ def lire_ecarts(sens: str, fournisseur: str = "", gestionnaire: str = "",
         params["dmax"] = date_max
     depuis, p_depuis = _desadv_depuis(sens, "d.")
     params.update(p_depuis)
+    if sens == SENS_ACHAT and commandes_disponibles():
+        # L'ERP n'émet d'avis d'achat que pour les commandes ouvertes (CO-…) :
+        # un BL rattaché à une autre commande n'attend aucun avis.
+        conds_bl.append("(b.commande IS NULL OR btrim(b.commande) = '' "
+                        "OR upper(btrim(b.commande)) LIKE 'CO%%')")
     extra_bl = ("  AND " + "\n  AND ".join(conds_bl)) if conds_bl else ""
     extra_dsd = ("  AND " + "\n  AND ".join(conds_dsd)) if conds_dsd else ""
     bl_sans = _run(
         f"""
-        SELECT numero_bl, date_reception, nom_fournisseur, saisie_par, saisie_le
+        SELECT numero_bl, date_reception, nom_fournisseur,
+               {_col_commande("b.")} AS commande, saisie_par, saisie_le
         FROM {s.pg_schema}.suivi_bl b
         WHERE type_operation = ANY(%(types)s)
           AND (est_supprime IS NULL OR est_supprime = false)
@@ -1667,7 +1909,8 @@ def lire_ecarts(sens: str, fournisseur: str = "", gestionnaire: str = "",
         params=params, fetch=True)
     desadv_sans = _run(
         f"""
-        SELECT numero_bl, nom_fournisseur, integrationdate
+        SELECT numero_bl, nom_fournisseur, {_col_commande("d.")} AS commande,
+               integrationdate
         FROM {s.pg_schema}.base_desadv d
         WHERE sens = %(sens)s
           AND d.actif = true{depuis}

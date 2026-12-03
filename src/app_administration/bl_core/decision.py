@@ -17,12 +17,14 @@ Les trois niveaux de confiance, du plus fort au plus faible :
    pour ce sens. C'est un recoupement avec un système tiers : le tiers est
    alors pris **dans le DESADV**, pas dans la lecture du modèle. Confiance
    maximale, création automatique.
-2. **code** — pas de DESADV, mais le modèle a lu un *code tiers*
-   (`S-000000` / `C-000000`) qui existe au référentiel. Un code est bien plus
-   robuste qu'une raison sociale : peu de caractères, format contraint. La
-   création automatique est possible mais **désactivée par défaut**
+2. **code** ou **commande** — pas de DESADV, mais le modèle a lu un *code
+   tiers* (`S-000000` / `C-000000`) qui existe au référentiel, ou un *numéro
+   de commande* connu de l'ERP, qui désigne son tiers. Un identifiant est bien
+   plus robuste qu'une raison sociale : peu de caractères, format contraint.
+   La création automatique est possible mais **désactivée par défaut**
    (`BL_SCAN_AUTO_SANS_DESADV`), le temps de mesurer la précision réelle sur
-   parc de fournisseurs.
+   parc de fournisseurs. Si le tiers lu et celui de la commande se
+   contredisent, validation humaine.
 3. **nom** ou **aucun** — rapprochement par raison sociale, ou tiers non
    identifié : validation humaine, toujours.
 
@@ -39,12 +41,14 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import extraction
+from .validation import avis_attendu
 
 logger = logging.getLogger("bl.decision")
 
 # Niveaux de confiance, du plus fort au plus faible.
 CONFIANCE_DESADV = "desadv"
 CONFIANCE_CODE = "code"
+CONFIANCE_COMMANDE = "commande"
 CONFIANCE_NOM = "nom"
 CONFIANCE_AUCUNE = "aucun"
 
@@ -107,18 +111,54 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
             recu_le: datetime.datetime, *,
             desadv_pour_numero: Callable[[str], Optional[str]],
             numero_disponible: Callable[[str], bool],
-            auto_sans_desadv: bool = False) -> Decision:
+            auto_sans_desadv: bool = False,
+            commande_connue: Optional[Callable[[str], Optional[dict]]] = None,
+            commande_desadv: Optional[Callable[[str], Optional[str]]] = None,
+            ) -> Decision:
     """Décide du sort d'un scan analysé et prépare les champs du BL.
 
     `infos` sort de `extraction.extraire_infos_bl` (toutes les pages du
     bordereau analysées ensemble). Les fonctions injectées interrogent la base :
 
     * ``desadv_pour_numero(numero)`` -> tiers annoncé par l'ERP, ou None ;
-    * ``numero_disponible(numero)``  -> False si le numéro existe déjà.
+    * ``numero_disponible(numero)``  -> False si le numéro existe déjà ;
+    * ``commande_connue(texte)``     -> commande de l'ERP correspondant au
+      numéro de commande lu (`{commande, tiers}`), ou None ;
+    * ``commande_desadv(numero)``    -> commande annoncée par l'avis
+      d'expédition de ce numéro de BL, ou "".
+
+    La commande est une AIDE : reconnue dans l'ERP, elle identifie le tiers
+    aussi sûrement que son code, et signale un désaccord avec le tiers lu.
+    Elle ne remplace jamais l'avis d'expédition.
     """
     numero = (infos.get("numero_bl") or "").strip()
     tiers_reconnu, fiabilite = extraction.rapprocher_tiers(
         infos.get("code_tiers"), infos.get("tiers"), tiers_connus)
+
+    # --- Commande lue sur le bordereau, confrontée à l'ERP ---------------
+    commande_lue = (infos.get("commande") or "").strip()
+    connue = None
+    if commande_lue and commande_connue is not None:
+        try:
+            connue = commande_connue(commande_lue)
+        except Exception as exc:
+            logger.warning("Recherche de la commande « %s » impossible : %s",
+                           commande_lue, exc)
+    commande = connue["commande"] if connue else commande_lue
+    tiers_commande = (connue or {}).get("tiers")
+    if tiers_commande not in tiers_connus:
+        tiers_commande = None
+    desaccord = ""
+    if tiers_commande:
+        if not tiers_reconnu:
+            tiers_reconnu, fiabilite = tiers_commande, CONFIANCE_COMMANDE
+        elif tiers_reconnu == tiers_commande:
+            if fiabilite == "nom":             # deux indices concordants
+                fiabilite = CONFIANCE_COMMANDE
+        else:
+            desaccord = (
+                f"Le scan indique « {tiers_reconnu} », mais la commande "
+                f"« {commande} » est passée chez « {tiers_commande} ».")
 
     # --- Champs communs, quelle que soit l'issue -------------------------
     date_bl = _date_lue(infos.get("date", "")) or recu_le.date()
@@ -128,7 +168,14 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
         "date_reception": date_bl,
         "date_lue": bool(_date_lue(infos.get("date", ""))),
         "fiabilite_tiers": fiabilite,
+        # Meilleure valeur connue de la commande (pré-remplissage) ;
+        # `commande_erp` dit si elle est attestée par l'ERP — seule une
+        # commande attestée est portée sur un BL créé sans intervention.
+        "commande": commande,
+        "commande_erp": bool(connue),
     }
+    if desaccord:
+        champs["ecart_commande"] = desaccord
 
     def _refuser(motif: str, confiance: str) -> Decision:
         return Decision(False, confiance, motif, champs)
@@ -163,26 +210,49 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
             champs["ecart_tiers"] = (
                 f"Le scan indique « {tiers_reconnu} », l'avis d'expédition "
                 f"« {tiers_desadv} ».")
+        # La commande de l'avis fait foi, elle aussi.
+        if commande_desadv is not None:
+            try:
+                annoncee = (commande_desadv(numero) or "").strip()
+            except Exception:
+                annoncee = ""
+            if annoncee:
+                champs["commande"], champs["commande_erp"] = annoncee, True
+        champs.pop("ecart_commande", None)     # l'avis a tranché
         return Decision(True, CONFIANCE_DESADV, "", champs)
 
-    # --- Voie 2 : code tiers reconnu au référentiel -----------------------
-    if fiabilite == "code" and tiers_reconnu:
+    # --- Voie 2 : tiers identifié par son code ou par la commande ---------
+    if fiabilite in ("code", CONFIANCE_COMMANDE) and tiers_reconnu:
+        confiance = (CONFIANCE_COMMANDE if fiabilite == CONFIANCE_COMMANDE
+                     else CONFIANCE_CODE)
+        if desaccord:
+            return _refuser(f"{desaccord} À confirmer.", confiance)
+        par = ("la commande" if fiabilite == CONFIANCE_COMMANDE
+               else "son code")
+        if connue and not avis_attendu(sens, commande):
+            # Commande d'achat ponctuelle : aucun avis ne viendra jamais.
+            contexte = (f"La commande « {commande} » n'est pas une commande "
+                        "ouverte (CO-…) : l'ERP n'émet pas d'avis d'expédition "
+                        "pour elle.")
+        else:
+            contexte = f"Aucun avis d'expédition pour « {numero} »."
         if not auto_sans_desadv:
             return _refuser(
-                f"Aucun avis d'expédition pour « {numero} ». Le code tiers est "
-                "reconnu, mais la création automatique sans DESADV est "
-                "désactivée (Gestion ▸ Paramètres).", CONFIANCE_CODE)
+                f"{contexte} Le tiers est identifié par {par}, mais la "
+                "création automatique sans avis d'expédition est désactivée "
+                "(Gestion ▸ Paramètres).", confiance)
         if not champs["date_lue"]:
             return _refuser(
-                "Aucun avis d'expédition et aucune date lisible sur le scan : "
-                "la date de réception doit être confirmée.", CONFIANCE_CODE)
-        return Decision(True, CONFIANCE_CODE, "", champs)
+                f"{contexte} Aucune date lisible sur le scan : la date de "
+                "réception doit être confirmée.", confiance)
+        return Decision(True, confiance, "", champs)
 
     # --- Voie 3 : tout le reste -> validation humaine ---------------------
     if tiers_reconnu:
         return _refuser(
             f"Tiers rapproché sur la raison sociale seule (« {tiers_reconnu} ») "
-            "et aucun avis d'expédition : à confirmer.", CONFIANCE_NOM)
+            "et aucun avis d'expédition : à confirmer."
+            + (f" {desaccord}" if desaccord else ""), CONFIANCE_NOM)
     detecte = " / ".join(x for x in (infos.get("code_tiers"),
                                      infos.get("tiers")) if x)
     return _refuser(

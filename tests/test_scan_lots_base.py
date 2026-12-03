@@ -5,7 +5,7 @@ sur le SQL (contraintes, clés d'idempotence, verrous, transaction). Celui-ci
 joue la migration réelle et le vrai `repository`. Seul le modèle est simulé.
 
 Ignoré par défaut. Pour le lancer, sur une base JETABLE dont le nom contient
-« test », migrations V001 et V002 jouées :
+« test », migrations V001 à V005 jouées :
 
     BL_TEST_DSN="host=127.0.0.1 port=5432 dbname=bltest user=postgres" \\
         python -m pytest tests/test_scan_lots_base.py
@@ -77,6 +77,9 @@ def env(monkeypatch):
             cx.execute("DELETE FROM bl_scan.base_desadv WHERE numero_bl LIKE %s",
                        (PREFIXE + "%",))
             cx.execute("DELETE FROM bl_scan.base_tiers WHERE name LIKE 'S-TST%'")
+            cx.execute("DELETE FROM bl_scan.commandes WHERE commande LIKE '%TST%'")
+            # L'audit n'a pas de clé étrangère : il survivrait d'un passage à l'autre.
+            cx.execute("DELETE FROM bl_scan.audit_bl WHERE id_bl LIKE 'tst-TSTLOT-%'")
 
     nettoyer()
     with psycopg.connect(DSN, autocommit=True) as cx:
@@ -336,3 +339,178 @@ def test_reglages_et_debut_de_rapprochement(env):
             cx.execute("DELETE FROM bl_scan.parametres")
         parametres.appliquer()
 
+
+
+def _modele_qui_lit(extraction, lectures):
+    """Doublure du modèle : renvoie, pour chaque scan, la lecture prévue."""
+    file = iter(lectures)
+    return types.SimpleNamespace(
+        ficher_page=lambda image, client=None: {"type": "bl"},
+        extraire_infos_bl=lambda pages, tiers, ref: {
+            **{c: "" for c in extraction.CHAMPS_ATTENDUS}, **next(file)},
+        endpoint_configure=lambda: "simule", Referentiel=extraction.Referentiel,
+        CHAMPS_ATTENDUS=extraction.CHAMPS_ATTENDUS)
+
+
+def test_rattrapage_a_l_arrivee_de_l_avis(env):
+    """t1 : le scan part en validation faute d'avis d'expédition. t2 : l'avis
+    est arrivé — le rattrapage crée le BL sans relire le scan, et laisse
+    intacts les scans qu'un gestionnaire a ouverts."""
+    psycopg = env
+    from bl_core import pipeline as job
+    importlib.reload(job)
+    from bl_core import decision, extraction, repository, scan_pdf, segmentation
+
+    C, D, E = PREFIXE + "C3", PREFIXE + "D4", PREFIXE + "E5"
+    modele = _modele_qui_lit(extraction, [{"numero_bl": C}, {"numero_bl": D},
+                                          {"numero_bl": E}])
+    modules = (decision, modele, repository, scan_pdf, segmentation)
+    ids = {}
+    for rang, numero in enumerate((C, D, E)):
+        ids[numero] = repository.enregistrer_scan(
+            f"tstlot:rattrapage-{rang}", "MAIL", "copieur@essai",
+            "scans-bl-reception@essai", "Scan", f"{numero}.pdf",
+            _pdf([f"bl {numero}"]), 1, "ACHAT",
+            RECU + datetime.timedelta(minutes=rang))
+    metriques = job.traiter_la_file(repository, modules, 150, max_scans=20)
+    assert (metriques["a_valider"], metriques["crees_auto"]) == (3, 0)
+
+    # Rien n'est arrivé : rien n'est rattrapé, rien n'est verrouillé.
+    assert job.rattraper_validations(modules=modules) == {
+        "examines": 0, "rattrapes": 0, "erreurs": 0}
+
+    # t2 : les avis de C3 et D4 arrivent ; un gestionnaire a ouvert D4.
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute("INSERT INTO bl_scan.commandes (sens, commande, tiers_source_key) "
+                   "VALUES ('ACHAT', 'CO-TST01', 'KTST1')")
+        for numero in (C, D):
+            cx.execute(
+                "INSERT INTO bl_scan.base_desadv (numero_bl, nom_fournisseur, sens, "
+                "source_donnee, commande) VALUES (%s, 'S-TST001 : FOURNISSEUR ESSAI', "
+                "'ACHAT', 'MANUEL', 'CO-TST01')", (numero,))
+    assert repository.verrouiller_scan(ids[D], "gestionnaire@essai")
+
+    assert job.rattraper_validations(modules=modules) == {
+        "examines": 1, "rattrapes": 1, "erreurs": 0}
+
+    with psycopg.connect(DSN) as cx:
+        assert cx.execute(
+            "SELECT b.numero_bl, b.nom_fournisseur, b.origine, b.commande, b.saisie_par, "
+            "       b.document_statut, b.desadv_rapproche, (SELECT count(*) FROM bl_scan.pieces_jointes_bl p "
+            "                            WHERE p.id_bl = b.id_bl) "
+            "FROM bl_scan.suivi_bl b WHERE b.numero_bl LIKE %s", (PREFIXE + "%",)
+        ).fetchall() == [(C, "S-TST001 : FOURNISSEUR ESSAI", "SCAN_RATTRAPE",
+                          "CO-TST01", "pipeline:scan", "COMPLET", True, 1)]
+        etats = dict((numero, cx.execute(
+            "SELECT statut, confiance, id_bl IS NOT NULL, verrouille_par, traite_par "
+            "FROM bl_scan.scans_recus WHERE id = %s", (ids[numero],)).fetchone())
+            for numero in (C, D, E))
+    assert etats[C] == ("TRAITE_AUTO", "desadv", True, None, "pipeline:scan")
+    # Ouvert par un gestionnaire : intact, toujours à lui.
+    assert (etats[D][0], etats[D][2], etats[D][3]) == (
+        "A_VALIDER", False, "gestionnaire@essai")
+    # Toujours sans avis : intact, non verrouillé.
+    assert etats[E][0] == "A_VALIDER" and etats[E][3] is None
+
+    # Rejouer ne crée rien de plus ; D4 est rattrapé dès que le gestionnaire le rend.
+    assert job.rattraper_validations(modules=modules)["rattrapes"] == 0
+    repository.liberer_scan(ids[D])
+    assert job.rattraper_validations(modules=modules)["rattrapes"] == 1
+    # Un numéro déjà pris par un BL n'est plus candidat (pas de PDF rechargé).
+    assert repository.prendre_scans_a_rattraper("ACHAT", "pipeline:scan") == []
+
+
+def test_commande_reconnue_tiers_et_ecarts(env):
+    """La commande lue est reconnue sous ses deux formes, désigne le tiers,
+    est portée par le BL, et retire des écarts les BL d'achat d'une commande
+    ponctuelle (l'ERP n'émet d'avis que pour les commandes ouvertes)."""
+    psycopg = env
+    from bl_core import pipeline as job
+    importlib.reload(job)
+    from bl_core import decision, extraction, repository, scan_pdf, segmentation
+
+    TIERS = "S-TST001 : FOURNISSEUR ESSAI"
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute("UPDATE bl_scan.base_tiers SET source_key = 'KTST1' WHERE name = %s",
+                   (TIERS,))
+        cx.execute(
+            "INSERT INTO bl_scan.commandes (sens, commande, commande_longue, "
+            "tiers_source_key) VALUES ('ACHAT', 'TST035228', 'PO-TST1026035228', 'KTST1'), "
+            "('ACHAT', 'CO-TST01', NULL, 'KTST1'), ('VENTE', 'NPEM-TST062', NULL, 'KTSTC')")
+    assert repository.commandes_disponibles()
+    repository.vider_caches_referentiels()
+
+    attendu = {"commande": "TST035228", "commande_longue": "PO-TST1026035228",
+               "tiers": TIERS}
+    for saisie in ("TST035228", "po-tst1026035228", "PO TST 1026 035228",
+                   "TST1026035228", " tst035228 "):
+        assert repository.chercher_commande(saisie, "ACHAT") == attendu, saisie
+    assert repository.chercher_commande("CO-TST01", "ACHAT")["commande"] == "CO-TST01"
+    assert repository.chercher_commande("TST035228", "VENTE") is None
+    assert repository.chercher_commande("TST999999", "ACHAT") is None
+    assert repository.chercher_commande("12", "ACHAT") is None
+    # Commande de vente dont le client n'est pas au référentiel : reconnue, sans tiers.
+    assert repository.chercher_commande("NPEM-TST062", "VENTE") == {
+        "commande": "NPEM-TST062", "commande_longue": "", "tiers": None}
+
+    # Le modèle ne lit pas le tiers, mais lit la commande (forme longue).
+    F, G = PREFIXE + "F6", PREFIXE + "G7"
+    modele = _modele_qui_lit(extraction, [
+        {"numero_bl": F, "commande": "PO-TST1026035228"},
+        {"numero_bl": G, "commande": "CO-TST01", "tiers": "Fournisseur Essai"}])
+    modules = (decision, modele, repository, scan_pdf, segmentation)
+    ids = [repository.enregistrer_scan(
+        f"tstlot:commande-{rang}", "MAIL", "copieur@essai", "scans-bl-reception@essai",
+        "Scan", f"{numero}.pdf", _pdf([f"bl {numero}"]), 1, "ACHAT",
+        RECU + datetime.timedelta(minutes=rang)) for rang, numero in enumerate((F, G))]
+    assert job.traiter_la_file(repository, modules, 150, max_scans=20)["a_valider"] == 2
+    with psycopg.connect(DSN) as cx:
+        lignes = [cx.execute(
+            "SELECT confiance, motif_validation, extraction->>'commande', "
+            "       extraction->>'fournisseur', extraction->>'commande_erp' "
+            "FROM bl_scan.scans_recus WHERE id = %s", (i,)).fetchone() for i in ids]
+    # Tiers déduit de la commande ; commande ramenée à sa forme ERP.
+    assert lignes[0][0] == "commande" and lignes[0][2:] == ("TST035228", TIERS, "True")
+    assert "n'est pas une commande ouverte" in lignes[0][1]
+    assert lignes[1][0] == "commande" and lignes[1][2] == "CO-TST01"
+    assert "Aucun avis d'expédition" in lignes[1][1]
+
+    # BL créés à la validation, avec leur commande.
+    for numero, commande in ((F, "TST035228"), (G, "CO-TST01"), (PREFIXE + "H8", "")):
+        repository.creer_bl_depuis_scan(
+            id_bl=f"tst-{numero}", numero_bl=numero, nom_fournisseur=TIERS,
+            type_operation="RECEPTION", utilisateur="gestionnaire@essai",
+            pages=[b"\xff\xd8page"], origine="SCAN_VALIDE", commande=commande)
+    df, total = repository.rechercher_bl(numero=PREFIXE, commande="tst0352")
+    assert total == 1 and df["commande"].tolist() == ["TST035228"]
+    df, _ = repository.rechercher_bl(numero=PREFIXE)
+    assert sorted(c or "" for c in df["commande"]) == ["", "CO-TST01", "TST035228"]
+
+    # Écarts : le BL de la commande ponctuelle n'attend aucun avis.
+    bl_sans, _avis = repository.lire_ecarts("ACHAT", fournisseur="fournisseur essai")
+    numeros = set(bl_sans["numero_bl"])
+    assert F not in numeros and {G, PREFIXE + "H8"} <= numeros
+    assert bl_sans.set_index("numero_bl").loc[G, "commande"] == "CO-TST01"
+
+    # Corriger la commande d'un BL : tracé, et l'écart suit.
+    repository.mettre_a_jour_bl(f"tst-{F}", {"commande": "CO-TST01"}, "gestionnaire@essai")
+    bl_sans, _avis = repository.lire_ecarts("ACHAT", fournisseur="fournisseur essai")
+    assert F in set(bl_sans["numero_bl"])
+    repository.mettre_a_jour_bl(f"tst-{F}", {"commande": ""}, "gestionnaire@essai")
+    with psycopg.connect(DSN) as cx:
+        assert cx.execute("SELECT commande FROM bl_scan.suivi_bl WHERE id_bl = %s",
+                          (f"tst-{F}",)).fetchone() == (None,)
+        assert cx.execute(
+            "SELECT count(*) FROM bl_scan.audit_bl WHERE id_bl = %s AND champ = 'commande'",
+            (f"tst-{F}",)).fetchone() == (2,)
+
+    # Avis d'expédition de la commande : aide à retrouver un numéro mal lu.
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute("UPDATE bl_scan.base_desadv SET commande = 'CO-TST01' "
+                   "WHERE numero_bl = %s", (PREFIXE + "A1",))
+    repository.vider_caches_referentiels()
+    assert repository.bls_desadv_pour_commande("co-tst01", "ACHAT") == [PREFIXE + "A1"]
+    assert repository.commande_du_desadv(PREFIXE + "A1", "ACHAT") == "CO-TST01"
+    avis = repository.lire_desadv("ACHAT", numero=PREFIXE, commande="co-tst")
+    assert avis["numero_bl"].tolist() == [PREFIXE + "A1"]
+    assert not repository.lire_commandes("ACHAT", texte="tst035").empty

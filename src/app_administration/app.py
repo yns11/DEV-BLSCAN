@@ -42,6 +42,12 @@ SETTINGS = get_settings()
 # opérateurs désignés par BL_PIPELINE_OPERATEURS.
 PEUT_LANCER_PIPELINE = (rbac.ROLE_ADMIN in CTX_RBAC["roles"]
                         or utilisateur.strip().lower() in SETTINGS.pipeline_operateurs)
+# Champ « Commande » et table des commandes : actifs une fois la migration
+# V005 jouée. D'ici là, l'application fonctionne comme avant.
+try:
+    AVEC_COMMANDES = repository.commandes_disponibles()
+except Exception:
+    AVEC_COMMANDES = False
 TAILLE_PAGE = 50
 EFFACER = "__effacer__"          # sentinelle : « retirer la clé » (défaut du widget)
 
@@ -489,16 +495,30 @@ def dialog_modifier_bl(bl: dict, ids_photos: list[str], cle_grille: str):
         nouveau_tiers = st.selectbox(
             "Tiers", options=tiers_options, index=index_tiers,
             placeholder="Tapez quelques lettres pour chercher…")
+        commande = st.text_input(
+            "Commande", value=bl.get("commande") or "", max_chars=60,
+            disabled=not AVEC_COMMANDES,
+            placeholder="Facultatif — ex. CO-000123, PO-1026035228, NPEM-000123",
+            help="Reconnue sous sa forme courte ou longue si l'ERP la connaît.")
 
         if st.form_submit_button("💾 Enregistrer", type="primary", width="stretch"):
-            st.session_state["fiche_a_confirmer"] = {
+            champs_fiche = {
                 "numero_bl": numero.strip(), "date_reception": date_op,
                 "nom_fournisseur": nouveau_tiers}
+            if AVEC_COMMANDES:
+                connue = _commande_connue(commande, sens_bl)
+                champs_fiche["commande"] = (connue["commande"] if connue
+                                            else commande.strip())
+            st.session_state["fiche_a_confirmer"] = champs_fiche
 
     # Confirmation en deux temps, dans la même boîte de dialogue.
     champs = st.session_state.get("fiche_a_confirmer")
     if champs is not None:
         st.warning(f"Enregistrer les modifications du BL « {champs['numero_bl']} » ?")
+        connue = _commande_connue(champs.get("commande") or "", sens_bl)
+        if connue and connue.get("tiers") and connue["tiers"] != champs["nom_fournisseur"]:
+            st.caption(f"⚠️ La commande « {connue['commande']} » est passée chez "
+                       f"« {connue['tiers']} ».")
         col_ok, col_ko = st.columns(2)
         if col_ok.button("✅ Confirmer", type="primary", width="stretch"):
             st.session_state.pop("fiche_a_confirmer", None)
@@ -533,7 +553,8 @@ def dialog_voir_images(bl: dict, ids_photos: list[str], cle_grille: str = ""):
         st.warning(f"{erreurs} page(s) inaccessible(s).")
     if not pages:
         return
-    rotations = ui.visionneuse_images(pages, f"BL {numero_bl}", cle=f"vis_bl_{id_bl}")
+    rotations = ui.visionneuse_images(pages, f"BL {numero_bl}", cle=f"vis_bl_{id_bl}",
+                                      reserve=170, ajustement="hauteur")
     # Une page redressée ici peut être enregistrée ainsi dans le BL.
     if rotations and modifiable(VUE_BL, _sens_du_bl(bl)):
         st.info(f"↻ {len(rotations)} page(s) pivotée(s). Enregistrez pour que le "
@@ -680,8 +701,18 @@ def dialog_confirmer_restauration(df: pd.DataFrame, ids: list[str], cle_grille: 
 # =====================================================================
 # VUES « BL » (réception / expédition) — KPI + grille + ruban d'actions
 # =====================================================================
-ORIGINES_BL = {"SCAN_AUTO": "🤖 Automatique", "SCAN_VALIDE": "👤 Validé",
-               "MANUEL": "✍️ Manuel"}
+ORIGINES_BL = {"SCAN_AUTO": "🤖 Automatique",
+               "SCAN_RATTRAPE": "🤖 Automatique, à l'arrivée de l'avis",
+               "SCAN_VALIDE": "👤 Validé", "MANUEL": "✍️ Manuel"}
+
+
+def _etat_avis(sens, rapproche, commande) -> str:
+    """Colonne « Avis d'expédition » d'un BL."""
+    if pd.notna(rapproche) and bool(rapproche):
+        return "🔗 trouvé"
+    if pd.notna(commande) and not repository.avis_attendu(sens, commande):
+        return "non attendu"
+    return "—"
 
 
 def vue_bl() -> None:
@@ -690,7 +721,7 @@ def vue_bl() -> None:
     et ne peut modifier que ceux où il en a le droit."""
     cle_grille, cle_page = "grille_bl", "page_bl"
     cles_ecran = ["per_bl", "perso_bl", "f_num_bl", "f_tiers_bl", "f_sens_bl",
-                  "f_gest_bl", "f_sup_bl", "cols_bl", "f_champdate_bl"]
+                  "f_gest_bl", "f_sup_bl", "cols_bl", "f_champdate_bl", "f_cmd_bl"]
     memoriser_filtres("bl", cles_ecran)
 
     # --- Filtres (boutons + saisies) ---
@@ -704,9 +735,11 @@ def vue_bl() -> None:
         champ_date = CHAMPS_DATE_PAR_LIBELLE.get(
             libelle_champ, repository.CHAMP_DATE_OPERATION)
         dmin, dmax, sel_per = filtre_periode("bl")
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
         f_numero = c1.text_input("Numéro contient", key="f_num_bl").strip()
         f_tiers = c2.text_input("Tiers contient", key="f_tiers_bl").strip()
+        f_cmd = c3.text_input("Commande contient", key="f_cmd_bl",
+                              disabled=not AVEC_COMMANDES).strip()
         sens_affiches = filtre_sens("f_sens_bl", VUE_BL)
         f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
                           key="f_gest_bl",
@@ -715,12 +748,18 @@ def vue_bl() -> None:
     types = [t for sens in sens_affiches for t in TYPES_DU_SENS[sens]]
 
     # --- Écrans + colonnes affichées (contrôles discrets) ---
-    colonnes_dispo = ["Numéro", "Date", "Sens", "Tiers", "Avis d'expédition",
-                      "Créé par", "Pages", "Enregistré par", "Enregistré le",
+    colonnes_dispo = ["Numéro", "Date", "Sens", "Tiers", "Commande",
+                      "Avis d'expédition", "Créé par", "Pages", "Enregistré par", "Enregistré le",
                       "Supprimé"]
     # Amorçage / assainissement AVANT le widget (valeurs venues d'un écran).
     actuel = st.session_state.get("cols_bl")
     valides = [c for c in (actuel or []) if c in colonnes_dispo]
+    # Une colonne ajoutée par une nouvelle version s'affiche d'office, même
+    # si le choix de colonnes mémorisé est antérieur.
+    if valides and "Commande" not in valides \
+            and not st.session_state.get("cols_bl_commande_vue"):
+        valides.insert(min(4, len(valides)), "Commande")
+    st.session_state["cols_bl_commande_vue"] = True
     st.session_state["cols_bl"] = valides or colonnes_dispo
     with st.container(horizontal=True, gap="small"):
         gestion_ecrans("bl", cles_ecran)
@@ -737,6 +776,8 @@ def vue_bl() -> None:
         chips.append((f"N° « {f_numero} »", "f_num_bl", ""))
     if f_tiers:
         chips.append((f"Tiers « {f_tiers} »", "f_tiers_bl", ""))
+    if f_cmd:
+        chips.append((f"Commande « {f_cmd} »", "f_cmd_bl", ""))
     if st.session_state.get("f_sens_bl"):
         chips.append((SENS_LIBELLES[st.session_state["f_sens_bl"]], "f_sens_bl", None))
     if f_gest:
@@ -747,7 +788,7 @@ def vue_bl() -> None:
 
     # Pagination et sélection réinitialisées quand les filtres changent.
     signature = (f_numero, f_tiers, str(dmin), str(dmax), tuple(sens_affiches),
-                 f_gest, f_suppr, champ_date)
+                 f_gest, f_suppr, champ_date, f_cmd)
     if st.session_state.get("sig_bl") != signature:
         st.session_state["sig_bl"] = signature
         st.session_state[cle_page] = 1
@@ -759,13 +800,14 @@ def vue_bl() -> None:
             numero=f_numero, fournisseur=f_tiers, types=types,
             date_min=dmin, date_max=dmax, gestionnaire=f_gest,
             inclure_supprimes=f_suppr, page=page, page_size=TAILLE_PAGE,
-            champ_date=champ_date,
+            champ_date=champ_date, commande=f_cmd,
         )
         df = df.reset_index(drop=True)
         photos = repository.photos_pour_bls(df["id_bl"].tolist() if not df.empty else [])
         stats = repository.stats_bl(numero=f_numero, fournisseur=f_tiers, types=types,
                                     date_min=dmin, date_max=dmax, gestionnaire=f_gest,
-                                    inclure_supprimes=f_suppr, champ_date=champ_date)
+                                    inclure_supprimes=f_suppr, champ_date=champ_date,
+                                    commande=f_cmd)
     except Exception as e:
         st.error(f"Erreur de lecture de la base : {e}")
         st.stop()
@@ -789,13 +831,16 @@ def vue_bl() -> None:
                   else pd.Series([None] * len(df)))
         origine = (df["origine"] if "origine" in df.columns
                    else pd.Series([None] * len(df)))
+        commandes = (df["commande"] if "commande" in df.columns
+                     else pd.Series([None] * len(df)))
         df_aff = pd.DataFrame({
             "Numéro": df["numero_bl"],
             "Date": df["date_reception"],
             "Sens": df["sens"].map(lambda s: SENS_LIBELLES.get(s, s)),
             "Tiers": df["nom_fournisseur"],
-            "Avis d'expédition": rappro.map(
-                lambda x: "🔗 trouvé" if (pd.notna(x) and bool(x)) else "—"),
+            "Commande": commandes.fillna(""),
+            "Avis d'expédition": [
+                _etat_avis(s, r, c) for s, r, c in zip(df["sens"], rappro, commandes)],
             "Créé par": origine.map(lambda o: ORIGINES_BL.get(o, "") if pd.notna(o) else ""),
             "Pages": df["id_bl"].map(lambda i: len(photos.get(i, []))),
             "Enregistré par": df["saisie_par"],
@@ -812,8 +857,10 @@ def vue_bl() -> None:
                     "Enregistré le", format="DD/MM/YYYY HH:mm"),
                 "Avis d'expédition": st.column_config.TextColumn(
                     "Avis d'expédition",
-                    help="Un avis d'expédition porte ce numéro (mis à jour par "
-                         "la synchronisation ERP)."),
+                    help="« trouvé » : un avis d'expédition porte ce numéro (mis à "
+                         "jour par la synchronisation ERP). « non attendu » : BL "
+                         "d'achat d'une commande ponctuelle, pour laquelle l'ERP "
+                         "n'émet pas d'avis."),
             },
         )
         lignes = set(evenement.selection.rows)
@@ -985,14 +1032,16 @@ def actualiser_avis_expedition() -> None:
 # =====================================================================
 def vue_desadv() -> None:
     cles_ecran = ["per_dsd", "perso_dsd", "f_num_dsd", "f_tiers_dsd", "f_sens_dsd",
-                  "f_gest_dsd", "tri_desadv", "sens_tri_desadv"]
+                  "f_gest_dsd", "tri_desadv", "sens_tri_desadv", "f_cmd_dsd"]
     memoriser_filtres("desadv", cles_ecran)
 
     with st.expander("🔍 Filtres", expanded=False):
         dmin, dmax, sel_per = filtre_periode("dsd", "Période d'intégration")
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
         f_num = c1.text_input("Numéro de BL contient", key="f_num_dsd").strip()
         f_tiers = c2.text_input("Tiers contient", key="f_tiers_dsd").strip()
+        f_cmd = c3.text_input("Commande contient", key="f_cmd_dsd",
+                              disabled=not AVEC_COMMANDES).strip()
         sens_affiches = filtre_sens("f_sens_dsd", VUE_AVIS)
         f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
                           key="f_gest_dsd",
@@ -1030,6 +1079,8 @@ def vue_desadv() -> None:
         chips.append((f"N° « {f_num} »", "f_num_dsd", ""))
     if f_tiers:
         chips.append((f"Tiers « {f_tiers} »", "f_tiers_dsd", ""))
+    if f_cmd:
+        chips.append((f"Commande « {f_cmd} »", "f_cmd_dsd", ""))
     if st.session_state.get("f_sens_dsd"):
         chips.append((SENS_LIBELLES[st.session_state["f_sens_dsd"]], "f_sens_dsd", None))
     if f_gest:
@@ -1038,14 +1089,17 @@ def vue_desadv() -> None:
                    cles_effacer=[c for c in cles_ecran if not c.startswith(("tri_", "sens_tri"))])
 
     try:
-        morceaux = [repository.lire_desadv(sens, f_num, f_tiers, f_gest, dmin, dmax)
+        morceaux = [repository.lire_desadv(sens, f_num, f_tiers, f_gest, dmin, dmax,
+                                           commande=f_cmd)
                     .assign(sens=sens) for sens in sens_affiches]
     except Exception as e:
         st.error(f"Erreur de lecture de la base : {e}")
         st.stop()
-    colonnes = ["sens", "numero_bl", "nom_fournisseur", "issuedatetime", "integrationdate"]
+    colonnes = ["sens", "numero_bl", "nom_fournisseur", "commande", "issuedatetime",
+                "integrationdate"]
     df = (pd.concat(morceaux, ignore_index=True) if morceaux
-          else pd.DataFrame(columns=colonnes))[colonnes]
+          else pd.DataFrame(columns=colonnes)).reindex(columns=colonnes)
+    df["commande"] = df["commande"].fillna("")
     df = df.sort_values(["integrationdate", "numero_bl"], ascending=[False, True],
                         na_position="last", kind="stable").reset_index(drop=True)
 
@@ -1062,6 +1116,9 @@ def vue_desadv() -> None:
         "numero_bl": st.column_config.TextColumn("Numéro de BL", required=True),
         "nom_fournisseur": st.column_config.SelectboxColumn(
             "Tiers", options=repository.lister_tous_tiers(), required=True),
+        "commande": st.column_config.TextColumn(
+            "Commande", disabled=True,
+            help="Commande annoncée par l'ERP pour cet avis."),
         "issuedatetime": st.column_config.DatetimeColumn("Créé le", disabled=True),
         "integrationdate": st.column_config.DateColumn("Date d'intégration", disabled=True),
     }
@@ -1075,10 +1132,11 @@ def vue_desadv() -> None:
     ruban = st.container()
     df, suffixe_tri = _tri_grille(df, cle, {"sens": "Sens", "numero_bl": "Numéro de BL",
                                             "nom_fournisseur": "Tiers",
+                                            "commande": "Commande",
                                             "issuedatetime": "Créé le",
                                             "integrationdate": "Date d'intégration"})
     st.caption("Ajoutez / modifiez / supprimez des lignes (numéro de BL unique par sens), "
-               "puis **💾 Enregistrer**. « Créé le » et « Date d'intégration » proviennent "
+               "puis **💾 Enregistrer**. « Commande », « Créé le » et « Date d'intégration » proviennent "
                "de l'ERP (lecture seule, rafraîchis par la synchronisation).")
     edite = st.data_editor(df, num_rows="dynamic", width="stretch",
                            key=f"{cle}{suffixe_tri}", hide_index=True, column_config=config)
@@ -1191,7 +1249,9 @@ def vue_ecarts() -> None:
         if debut:
             rappels.append(f"{SENS_LIBELLES[sens].lower()} : avis intégrés à partir "
                            f"du **{debut:%d/%m/%Y}**")
-    st.caption("Les numéros sont comparés sans tenir compte des majuscules."
+    st.caption("Les numéros sont comparés sans tenir compte des majuscules. Côté "
+               "achat, l'ERP n'émet d'avis que pour les commandes ouvertes (CO-…) : "
+               "un BL rattaché à une commande ponctuelle n'est pas un écart."
                + (" Pris en compte — " + " ; ".join(rappels)
                   + " (Gestion ▸ Paramètres)." if rappels else ""))
 
@@ -1210,8 +1270,11 @@ def vue_ecarts() -> None:
         for sens in sens_affiches:
             bl_sans, avis_sans = repository.lire_ecarts(sens, f_tiers, f_gest, dmin, dmax)
             libelle = SENS_LIBELLES[sens]
-            bl_morceaux.append(bl_sans.assign(sens=libelle))
-            avis_morceaux.append(avis_sans.assign(sens=libelle))
+            # Une commande absente s'affiche vide, pas « None ».
+            bl_morceaux.append(bl_sans.assign(
+                sens=libelle, commande=bl_sans.get("commande", pd.Series(dtype=str)).fillna("")))
+            avis_morceaux.append(avis_sans.assign(
+                sens=libelle, commande=avis_sans.get("commande", pd.Series(dtype=str)).fillna("")))
     except Exception as e:
         st.error(f"Erreur de lecture de la base : {e}")
         st.stop()
@@ -1230,12 +1293,14 @@ def vue_ecarts() -> None:
         else:
             st.dataframe(bl_sans, hide_index=True, width="stretch",
                          column_order=["sens", "numero_bl", "date_reception",
-                                       "nom_fournisseur", "saisie_par", "saisie_le"],
+                                       "nom_fournisseur", "commande", "saisie_par",
+                                       "saisie_le"],
                          column_config={
                              "sens": st.column_config.TextColumn("Sens"),
                              "numero_bl": st.column_config.TextColumn("Numéro de BL"),
                              "date_reception": st.column_config.DateColumn("Date"),
                              "nom_fournisseur": st.column_config.TextColumn("Tiers"),
+                             "commande": st.column_config.TextColumn("Commande"),
                              "saisie_par": st.column_config.TextColumn("Enregistré par"),
                              "saisie_le": st.column_config.DatetimeColumn("Enregistré le"),
                          })
@@ -1246,11 +1311,12 @@ def vue_ecarts() -> None:
         else:
             st.dataframe(avis_sans, hide_index=True, width="stretch",
                          column_order=["sens", "numero_bl", "nom_fournisseur",
-                                       "integrationdate"],
+                                       "commande", "integrationdate"],
                          column_config={
                              "sens": st.column_config.TextColumn("Sens"),
                              "numero_bl": st.column_config.TextColumn("Numéro de BL"),
                              "nom_fournisseur": st.column_config.TextColumn("Tiers"),
+                             "commande": st.column_config.TextColumn("Commande"),
                              "integrationdate": st.column_config.DateColumn("Intégré le"),
                          })
 
@@ -1317,7 +1383,59 @@ def _scan_referentiel(type_tiers: str, sens: str):
     return tous_tiers, extraction.Referentiel(
         tiers=tous_tiers,
         bls_pour_tiers=lambda nom: repository.bls_desadv_pour_tiers(nom, sens),
-        adresses=adresses)
+        adresses=adresses,
+        commande_connue=lambda texte: repository.chercher_commande(texte, sens),
+        bls_pour_commande=lambda c: repository.bls_desadv_pour_commande(c, sens))
+
+
+def _commande_connue(texte: str, sens: str):
+    """Commande de l'ERP correspondant à la saisie, ou None (y compris si la
+    base ne répond pas : le champ reste alors une saisie libre)."""
+    if not (texte or "").strip():
+        return None
+    try:
+        return repository.chercher_commande(texte.strip(), sens)
+    except Exception:
+        return None
+
+
+def champ_commande(valeur: str, sens: str, cle: str, tiers_choisi=None) -> str:
+    """Champ « Commande » d'un BL, avec son retour immédiat. Renvoie la valeur
+    à enregistrer : l'identifiant de l'ERP si la commande y est connue, sinon
+    la saisie telle quelle (le champ est facultatif)."""
+    saisie = st.text_input(
+        "Commande", value=valeur or "", max_chars=60, key=cle,
+        placeholder="Facultatif — ex. CO-000123, PO-1026035228, NPEM-000123",
+        help="Numéro de la commande à laquelle le BL se rapporte. S'il est "
+             "connu de l'ERP, il est reconnu sous sa forme courte ou longue et "
+             "désigne le tiers.").strip()
+    if not saisie:
+        return ""
+    connue = _commande_connue(saisie, sens)
+    if connue is None:
+        st.caption("ℹ️ Commande inconnue de l'ERP : elle sera enregistrée telle "
+                   "quelle.")
+        return saisie
+    numero = connue["commande"]
+    longue = f" ({connue['commande_longue']})" if connue.get("commande_longue") else ""
+    st.caption(f"✅ Commande de l'ERP : **{numero}**{longue}"
+               + (f" — {connue['tiers']}" if connue.get("tiers") else ""))
+    if connue.get("tiers") and tiers_choisi and connue["tiers"] != tiers_choisi:
+        st.warning(f"Cette commande est passée chez « {connue['tiers']} », pas "
+                   f"chez « {tiers_choisi} ». Vérifiez le tiers ou la commande.")
+    if not repository.avis_attendu(sens, numero):
+        st.caption("Commande ponctuelle : l'ERP n'émet pas d'avis d'expédition "
+                   "pour elle, ce BL ne sera pas compté comme un écart.")
+    else:
+        try:
+            annonces = repository.bls_desadv_pour_commande(numero, sens)
+        except Exception:
+            annonces = []
+        if annonces:
+            st.caption("📡 Avis d'expédition de cette commande : "
+                       + ", ".join(f"`{n}`" for n in annonces[:8])
+                       + (f" … (+{len(annonces) - 8})" if len(annonces) > 8 else ""))
+    return numero
 
 
 def _scan_pages(scan_id: int, pdf: bytes) -> list[bytes]:
@@ -1517,6 +1635,8 @@ def vue_validation_scans() -> None:
                        f"{detail['motif_validation']}")
         if infos.get("ecart_tiers"):
             st.info(f"ℹ️ {infos['ecart_tiers']}")
+        if infos.get("ecart_commande"):
+            st.warning(f"⚠️ {infos['ecart_commande']}")
 
         if st.button("🔄 Relancer la lecture automatique", width="stretch",
                      disabled=LECTURE_SEULE,
@@ -1555,6 +1675,11 @@ def vue_validation_scans() -> None:
 
         reconnu, fiabilite = extraction.rapprocher_tiers(
             infos.get("code_tiers"), infos.get("tiers"), tous_tiers)
+        # La commande lue, si l'ERP la connaît, désigne le tiers quand le
+        # bordereau ne permet pas de le reconnaître.
+        commande_lue = _commande_connue(str(infos.get("commande") or ""), sens)
+        if not reconnu and commande_lue and commande_lue.get("tiers") in tous_tiers:
+            reconnu, fiabilite = commande_lue["tiers"], "commande"
         options = tous_tiers
         index_tiers = options.index(reconnu) if reconnu in options else None
         fournisseur = st.selectbox(
@@ -1567,16 +1692,24 @@ def vue_validation_scans() -> None:
                                         infos.get("tiers")) if x)
         if detecte:
             marque = ("code ✓" if fiabilite == "code"
-                      else "nom ✓" if fiabilite == "nom" else "")
+                      else "nom ✓" if fiabilite == "nom"
+                      else "commande ✓" if fiabilite == "commande" else "")
             st.caption(f"🔎 détecté : « {detecte} »"
                        + (f" — reconnu ({marque}) : {reconnu}" if reconnu
                           else " — non trouvé au référentiel"))
+        elif fiabilite == "commande":
+            st.caption(f"🔎 tiers déduit de la commande : {reconnu}")
+
+        commande = ""
+        if AVEC_COMMANDES:
+            commande = champ_commande(str(infos.get("commande") or ""), sens,
+                                      f"scan_cmd_{ouvert}", fournisseur)
 
     with droite:
         # Visionneuse : zoom et ajustement sans rerun. Une page pivotée ici le
         # sera aussi dans le BL enregistré.
         rotations = ui.visionneuse_images(
-            pages, f"Scan {detail['nom_fichier']}", hauteur=780,
+            pages, f"Scan {detail['nom_fichier']}", hauteur=780, reserve=150,
             etiquettes=[f"Page {i + 1} / {len(pages)}" for i in range(len(pages))],
             avec_impression=False, cle=f"vis_scan_{ouvert}")
         if rotations:
@@ -1637,7 +1770,8 @@ def vue_validation_scans() -> None:
                 nom_fournisseur=fournisseur,
                 type_operation=type_operation, utilisateur=utilisateur,
                 pages=scan_pdf.appliquer_rotations(pages, rotations),
-                origine="SCAN_VALIDE", date_reception=date_bl)
+                origine="SCAN_VALIDE", date_reception=date_bl,
+                commande=commande)
         except Exception as exc:
             st.error(f"Création impossible : {exc}")
         else:
@@ -1844,7 +1978,7 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
 
     with st.expander("🔍 Voir les pages en grand (zoom, rotation)"):
         ui.visionneuse_images(
-            pages, f"Lot {detail['nom_fichier']}", hauteur=720,
+            pages, f"Lot {detail['nom_fichier']}", hauteur=720, reserve=140,
             etiquettes=[f"Page {i + 1} / {len(pages)} — {fiches[i].libelle()}"
                         for i in range(len(pages))],
             avec_impression=False)
@@ -1986,8 +2120,13 @@ def afficher_bilan_pipeline(cle: str) -> None:
         for motif in r.get("motifs_rejet", [])[:10]:
             st.caption(f"• Écarté — {motif}")
     elif nature == "analyse":
+        rattrapes = int(r.get("rattrapes") or 0)
+        suite = (f" **{rattrapes} BL créé(s) à l'arrivée de leur avis "
+                 "d'expédition** (scans qui attendaient une validation)."
+                 if rattrapes else "")
         if not r["scans"]:
-            st.info("**Analyse terminée** — aucun scan n'attendait.")
+            (st.success if rattrapes else st.info)(
+                "**Analyse terminée** — aucun scan n'attendait." + suite)
         else:
             texte = (f"**Analyse terminée** — {r['scans']} scan(s) traité(s) : "
                      f"{r['crees_auto']} BL créé(s) automatiquement, "
@@ -1997,7 +2136,7 @@ def afficher_bilan_pipeline(cle: str) -> None:
                      + (f", {r['lots_a_decouper']} lot(s) à découper"
                         if r["lots_a_decouper"] else "")
                      + (f", **{r['erreurs']} en erreur**" if r["erreurs"] else "")
-                     + ".")
+                     + "." + suite)
             (st.warning if r["erreurs"] else st.success)(texte)
     else:
         lien = f" [Voir l'exécution]({r['url']})" if r.get("url") else ""
@@ -2314,7 +2453,8 @@ def dialog_voir_scan(scan_id: int) -> None:
             etiquettes = [f"Page {i + 1} / {len(pages)} — page {int(debut) + i} "
                           "du scan d'origine" for i in range(len(pages))]
         ui.visionneuse_images(pages, scan.get("nom_fichier") or "Scan",
-                              etiquettes=etiquettes)
+                              etiquettes=etiquettes, reserve=260,
+                              ajustement="hauteur")
     st.download_button("⬇️ Télécharger le PDF d'origine", data=pdf,
                        file_name=scan.get("nom_fichier") or f"scan_{scan_id}.pdf",
                        mime="application/pdf", key=f"dl_scan_{scan_id}")
@@ -2332,8 +2472,61 @@ def _parse_date_scan(valeur):
 # =====================================================================
 # VUE « GESTION » — référentiels, rôles, qualité et paramètres, en onglets
 # =====================================================================
-ONGLETS_GESTION = ["🏭 Fournisseurs", "🤝 Clients", "👤 Gestionnaires",
-                   "💼 Portefeuilles", "📍 Adresses",
+def vue_commandes() -> None:
+    """Commandes d'achat et de vente connues de l'ERP (consultation)."""
+    st.caption("Commandes d'achat et de vente lues dans l'ERP à chaque "
+               "synchronisation. Elles servent à reconnaître le numéro de "
+               "commande d'un bordereau et à en déduire le tiers. Lecture seule.")
+    if not AVEC_COMMANDES:
+        st.warning("La table des commandes n'existe pas encore : exécutez "
+                   "`sql/migrations/V005__commandes.sql` dans l'éditeur SQL "
+                   "Lakebase, puis relancez la synchronisation ERP.")
+        return
+    memoriser_filtres("gestion:commandes", ["cmd_txt", "cmd_tiers", "cmd_sens"])
+    c1, c2, c3 = st.columns([2, 2, 1.4])
+    f_txt = c1.text_input("Commande contient", key="cmd_txt").strip()
+    f_tiers = c2.text_input("Tiers contient", key="cmd_tiers").strip()
+    f_sens = c3.segmented_control("Sens", list(SENS_LIBELLES), key="cmd_sens",
+                                  format_func=lambda s: SENS_LIBELLES[s]) or ""
+    limite = 2000
+    try:
+        df = repository.lire_commandes(f_sens, f_txt, f_tiers, limite=limite)
+    except Exception as e:
+        st.error(f"Erreur de lecture de la base : {e}")
+        return
+    if df.empty:
+        st.info("Aucune commande ne correspond. Si la liste est vide sans "
+                "filtre, la synchronisation ERP n'a pas encore tourné depuis la "
+                "migration V005 (Avis d'expédition ▸ « Actualiser depuis l'ERP »).")
+        return
+    df = df.assign(
+        sens=df["sens"].map(lambda s: SENS_LIBELLES.get(s, s)),
+        avis=[("attendus" if repository.avis_attendu(s, c) else "non émis")
+              for s, c in zip(df["sens"], df["commande"])])
+    st.dataframe(
+        df, hide_index=True, width="stretch",
+        column_order=["sens", "commande", "commande_longue", "tiers", "avis",
+                      "last_seen_at"],
+        column_config={
+            "sens": st.column_config.TextColumn("Sens"),
+            "commande": st.column_config.TextColumn("Commande"),
+            "commande_longue": st.column_config.TextColumn(
+                "Forme longue", help="Numéro imprimé sur les documents (PO-…)."),
+            "tiers": st.column_config.TextColumn("Tiers"),
+            "avis": st.column_config.TextColumn(
+                "Avis d'expédition",
+                help="Côté achat, l'ERP n'émet d'avis que pour les commandes "
+                     "ouvertes (CO-…)."),
+            "last_seen_at": st.column_config.DatetimeColumn(
+                "Vue dans l'ERP le", format="DD/MM/YYYY HH:mm"),
+        })
+    st.markdown(f"**{len(df)}** commande(s)"
+                + (f" · affichage limité aux {limite} premières : affinez les "
+                   "filtres" if len(df) >= limite else ""))
+
+
+ONGLETS_GESTION = ["🏭 Fournisseurs", "🤝 Clients", "🧾 Commandes",
+                   "👤 Gestionnaires", "💼 Portefeuilles", "📍 Adresses",
                    "🏢 Sites logistiques", "🔐 Rôles",
                    "🤖 Qualité IA", "⚙️ Paramètres"]
 
@@ -2367,6 +2560,8 @@ def vue_gestion() -> None:
             "tiers", nom, valeurs_fixes={"type_tiers": repository.TIERS_CLIENT},
             config_colonnes={
                 "name": st.column_config.TextColumn("Client", required=True)})
+    elif nom == "Commandes":
+        vue_commandes()
     elif nom == "Gestionnaires":
         st.caption("Les approvisionneurs. Chacun est rattaché à ses "
                    "fournisseurs dans l'onglet Portefeuilles.")
@@ -2534,6 +2729,12 @@ def render_vue_courante() -> None:
     elif vue == VUE_GESTION:
         vue_gestion()
 
+
+if not AVEC_COMMANDES and rbac.ROLE_ADMIN in CTX_RBAC["roles"]:
+    st.warning("🧾 Le champ « Commande » et la table des commandes sont "
+               "inactifs : exécutez `sql/migrations/V005__commandes.sql` dans "
+               "l'éditeur SQL Lakebase. Le reste de l'application fonctionne "
+               "normalement.")
 
 try:
     render_vue_courante()

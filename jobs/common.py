@@ -116,77 +116,6 @@ def lire_parametres(dbutils, specs) -> dict:
     return valeurs
 
 
-# Colonnes de `siledi_item_line` qui peuvent porter le numéro de la commande de
-# VENTE, de la plus probable à la moins probable. Côté achat la colonne
-# s'appelle `purchordernum` ; il n'existe pas de pendant du même nom, et la
-# bonne colonne dépend du paramétrage EDI de l'ERP. On ne la devine donc pas
-# sur son nom : on retient celle dont les valeurs retrouvent réellement des
-# commandes de vente (voir `choisir_commande_vente`).
-_COLONNES_COMMANDE_VENTE = ("salesordernum", "salesordernumber", "salesorderid",
-                            "salesid", "salesorder", "salesnum", "salesordernr",
-                            "orderid", "custordernum")
-
-
-def colonnes_commande_vente(colonnes, demandee: str = "") -> list[str]:
-    """Colonnes de `siledi_item_line` à essayer pour la commande de vente.
-
-    `demandee` (paramètre `sales_order_column` du job) est seule retenue si
-    elle est renseignée — liste vide si elle n'existe pas. Sinon : les noms
-    connus présents dans la table, dans l'ordre de préférence, puis toute
-    colonne dont le nom évoque une commande de vente. La comparaison ignore la
-    casse ; les noms renvoyés sont ceux de la table."""
-    reelles = {str(c).lower(): str(c) for c in colonnes}
-    if demandee:
-        nom = reelles.get(demandee.strip().lower())
-        return [nom] if nom else []
-    candidates = [reelles[c] for c in _COLONNES_COMMANDE_VENTE if c in reelles]
-    candidates += [nom for bas, nom in reelles.items()
-                   if nom not in candidates and "sales" in bas
-                   and any(m in bas for m in ("order", "num", "id"))]
-    return candidates
-
-
-def meilleure_colonne(correspondances: dict) -> str:
-    """Colonne qui retrouve le plus de commandes ; "" si aucune n'en retrouve.
-
-    À égalité, la première l'emporte : `correspondances` suit l'ordre de
-    préférence de `colonnes_commande_vente`."""
-    meilleure, maximum = "", 0
-    for colonne, nombre in correspondances.items():
-        if nombre > maximum:
-            meilleure, maximum = colonne, nombre
-    return meilleure
-
-
-def choisir_commande_vente(lignes_vente, commandes, candidates) -> tuple[str, dict]:
-    """Colonne des lignes EDI de vente qui se rattache à `sales_table.salesid`.
-
-    `lignes_vente` : lignes des avis d'expédition de vente (DataFrame Spark) ;
-    `commandes` : DataFrame portant une colonne `salesid`. Pour chaque
-    candidate, compte les lignes dont la valeur est un numéro de commande de
-    vente existant, et retient la meilleure. Renvoie (colonne, décomptes) ;
-    colonne "" si aucune candidate ne retrouve de commande."""
-    from pyspark.sql import functions as F
-
-    connues = commandes.select(F.col("salesid").alias("_commande")).distinct()
-    correspondances = {}
-    for colonne in candidates:
-        cles = lignes_vente.select(F.col(colonne).cast("string").alias("_cle"))
-        correspondances[colonne] = cles.join(
-            connues, F.col("_cle") == F.col("_commande"), "left_semi").count()
-    return meilleure_colonne(correspondances), correspondances
-
-
-def echantillon(dataframe, colonne: str, taille: int = 3) -> list[str]:
-    """Quelques valeurs non vides d'une colonne, pour un message de diagnostic."""
-    from pyspark.sql import functions as F
-
-    valeur = F.trim(F.col(colonne).cast("string"))
-    lignes = (dataframe.select(valeur.alias("v")).where(F.col("v").isNotNull() & (F.col("v") != ""))
-              .distinct().limit(taille).collect())
-    return [ligne["v"] for ligne in lignes]
-
-
 def entier_parametre(valeur: str, nom: str, minimum: int, maximum: int) -> int:
     try:
         entier = int(valeur)
@@ -243,6 +172,32 @@ def resoudre_endpoint(workspace: WorkspaceClient, host: str, endpoint: str = "")
     )
 
 
+def preparer_bl_core(workspace: WorkspaceClient, *, pg_host: str,
+                     pg_database: str, pg_schema: str, lakebase_endpoint: str = "",
+                     pg_user: str = "", application: str = "bldemat-job",
+                     **reglages: str) -> None:
+    """Branche `bl_core` sur Lakebase pour un job : pose les variables
+    d'environnement que `bl_core.config` et `bl_core.database` attendent.
+
+    `reglages` : variables supplémentaires propres au job (`BL_LLM_ENDPOINT`,
+    `BL_SCAN_DPI`…). À appeler avant d'importer `bl_core`."""
+    import os
+
+    os.environ.update({
+        "LAKEBASE_ENDPOINT": resoudre_endpoint(workspace, pg_host, lakebase_endpoint),
+        "PGHOST": pg_host,
+        "PGPORT": "5432",
+        "PGDATABASE": pg_database,
+        "PGUSER": pg_user or identite_connexion(workspace),
+        "PGSSLMODE": "require",
+        "PGAPPNAME": application,
+        "BL_PG_SCHEMA": pg_schema,
+        "BL_ENVIRONMENT": "prod",
+        "BL_RBAC_MODE": "strict",
+        **{cle: str(valeur) for cle, valeur in reglages.items()},
+    })
+
+
 @contextmanager
 def lakebase_connection(
     workspace: WorkspaceClient,
@@ -287,13 +242,15 @@ SYMBOLES_REQUIS = {
                    "ficher_page"),
     "graph_mail": ("BoiteMail", "ErreurGraph"),
     "parametres": ("appliquer", "amorcer_depuis_environnement"),
-    "pipeline": ("relever_boite", "analyser_la_file", "traiter_un_scan"),
+    "pipeline": ("relever_boite", "analyser_la_file", "traiter_un_scan",
+                 "rattraper_validations"),
     "scan_pdf": ("rasteriser", "compter_pages", "extraire_pages", "est_blanche",
                  "appliquer_rotations"),
     "repository": ("enregistrer_scan", "prendre_scans_a_analyser",
                    "cloturer_scan", "creer_bl_depuis_scan",
                    "creer_segments", "enregistrer_decoupage",
-                   "verifier_schema_multi_bl"),
+                   "verifier_schema_multi_bl", "prendre_scans_a_rattraper",
+                   "chercher_commande"),
     "segmentation": ("ficher_lot", "decouper", "charges_segments",
                      "pages_a_analyser"),
 }

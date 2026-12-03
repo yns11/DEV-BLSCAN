@@ -284,6 +284,31 @@ def decouper_lot(scan: dict, pages: list, modules, options,
     return repository.STATUT_SCAN_A_DECOUPER, {}
 
 
+def _decider(decision, repository, infos: dict, sens: str, type_operation: str,
+             tiers_connus: list, recu_le):
+    """La règle de décision, branchée sur la base. Commune à l'analyse d'un
+    scan et au rattrapage : les deux appliquent exactement la même règle."""
+    return decision.decider(
+        infos, sens, type_operation, tiers_connus, recu_le,
+        desadv_pour_numero=lambda num: repository.fournisseur_pour_bl(num, sens),
+        numero_disponible=lambda num: repository.numero_bl_disponible(
+            num, type_operation),
+        auto_sans_desadv=get_settings().scan_auto_sans_desadv,
+        commande_connue=lambda texte: repository.chercher_commande(texte, sens),
+        commande_desadv=lambda num: repository.commande_du_desadv(num, sens))
+
+
+def _trace(infos: dict, verdict) -> dict:
+    """Ce qui est conservé avec le scan : la lecture, puis les valeurs retenues."""
+    return {**infos, **{cle: str(val) for cle, val in verdict.champs.items()}}
+
+
+def _commande_attestee(champs: dict) -> str:
+    """Commande portée sur un BL créé sans intervention : uniquement si l'ERP
+    la connaît. Une commande simplement lue sur le scan attend un regard."""
+    return str(champs.get("commande") or "") if champs.get("commande_erp") else ""
+
+
 def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
     """Analyse et conclut un scan. Renvoie le statut appliqué.
 
@@ -327,7 +352,9 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
     referentiel = extraction.Referentiel(
         tiers=tiers_connus,
         bls_pour_tiers=lambda nom: repository.bls_desadv_pour_tiers(nom, sens),
-        adresses=adresses)
+        adresses=adresses,
+        commande_connue=lambda texte: repository.chercher_commande(texte, sens),
+        bls_pour_commande=lambda c: repository.bls_desadv_pour_commande(c, sens))
 
     if extraction.endpoint_configure():
         infos = extraction.extraire_infos_bl(pages_bl, tiers_libelle, referentiel)
@@ -339,14 +366,10 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
                        "sans pré-remplissage.", scan_id)
 
     # --- 3. Décision ------------------------------------------------------
-    verdict = decision.decider(
-        infos, sens, type_operation, tiers_connus, scan["recu_le"],
-        desadv_pour_numero=lambda num: repository.fournisseur_pour_bl(num, sens),
-        numero_disponible=lambda num: repository.numero_bl_disponible(
-            num, type_operation),
-        auto_sans_desadv=get_settings().scan_auto_sans_desadv)
+    verdict = _decider(decision, repository, infos, sens, type_operation,
+                       tiers_connus, scan["recu_le"])
 
-    trace = {**infos, **{cle: str(val) for cle, val in verdict.champs.items()}}
+    trace = _trace(infos, verdict)
     if avertissements:
         trace["avertissements_decoupage"] = avertissements
 
@@ -366,7 +389,8 @@ def traiter_un_scan(scan: dict, modules, dpi: int, options=None) -> str:
         id_bl=id_bl, numero_bl=champs["numero"],
         nom_fournisseur=champs["fournisseur"],
         type_operation=type_operation, utilisateur=ACTEUR, pages=pages,
-        origine="SCAN_AUTO", date_reception=champs["date_reception"])
+        origine="SCAN_AUTO", date_reception=champs["date_reception"],
+        commande=_commande_attestee(champs))
     repository.cloturer_scan(
         scan_id, repository.STATUT_SCAN_AUTO, confiance=verdict.confiance,
         extraction_json=trace, id_bl=id_bl, nb_pages=len(pages),
@@ -419,11 +443,121 @@ def traiter_la_file(repository, modules, dpi: int, max_scans: int,
 
 def analyser_la_file(progression: Progression = None,
                      max_scans: Optional[int] = None) -> dict:
-    """Analyse les scans en attente avec les réglages en vigueur."""
+    """Analyse les scans en attente avec les réglages en vigueur, puis
+    rattrape les scans à valider dont l'avis d'expédition est arrivé."""
     s = get_settings()
     repository.verifier_schema_multi_bl()
-    return traiter_la_file(repository, modules_reels(), s.scan_dpi,
-                           max_scans or s.scan_max_scans, progression=progression)
+    metriques = traiter_la_file(repository, modules_reels(), s.scan_dpi,
+                                max_scans or s.scan_max_scans,
+                                progression=progression)
+    rattrapage = rattraper_validations(progression=progression)
+    metriques["rattrapes"] = rattrapage["rattrapes"]
+    metriques["erreurs_rattrapage"] = rattrapage["erreurs"]
+    return metriques
+
+
+# ===========================================================================
+# 2 bis. RATTRAPAGE DES SCANS À VALIDER
+# ===========================================================================
+# Un scan part en validation à l'instant t1 parce qu'aucun avis d'expédition
+# ne porte son numéro. À t2 l'avis est arrivé dans l'ERP : la même règle de
+# décision conclurait à une création automatique. Le rattrapage la rejoue sur
+# la lecture DÉJÀ enregistrée — aucun appel au modèle — pour les seuls scans
+# dont le numéro correspond désormais à un avis.
+def rattraper_un_scan(scan_id: int, modules, dpi: int) -> bool:
+    """Rejoue la décision sur un scan à valider. Renvoie True si le BL a été
+    créé ; False si le scan doit rester en validation (il est alors intact).
+
+    Le BL n'est créé que si l'avis d'expédition le justifie (confiance
+    « desadv ») : le rattrapage n'applique aucune autre voie de création
+    automatique, même si un réglage a changé depuis l'analyse."""
+    decision, _extraction, repository, scan_pdf, _segmentation = modules
+    scan = repository.telecharger_scan(scan_id)
+    if (scan is None or scan.get("statut") != repository.STATUT_SCAN_A_VALIDER
+            or scan.get("id_bl")):
+        return False
+    infos = scan.get("extraction") or {}
+    if isinstance(infos, str):
+        import json
+        infos = json.loads(infos or "{}")
+    infos = {cle: ("" if valeur is None else str(valeur))
+             for cle, valeur in dict(infos).items()}
+    sens = scan["sens"]
+    est_vente = sens == repository.SENS_VENTE
+    type_operation = (repository.TYPE_EXPEDITION if est_vente
+                      else repository.TYPE_RECEPTION)
+    tiers_connus = repository.lister_tiers(
+        repository.TIERS_CLIENT if est_vente else repository.TIERS_FOURNISSEUR)
+    verdict = _decider(decision, repository, infos, sens, type_operation,
+                       tiers_connus, scan["recu_le"])
+    if not (verdict.automatique and verdict.confiance == decision.CONFIANCE_DESADV):
+        return False
+
+    pages = scan_pdf.rasteriser(scan["contenu"], dpi=dpi)
+    champs = verdict.champs
+    id_bl = str(uuid.uuid4())
+    repository.creer_bl_depuis_scan(
+        id_bl=id_bl, numero_bl=champs["numero"],
+        nom_fournisseur=champs["fournisseur"],
+        type_operation=type_operation, utilisateur=ACTEUR, pages=pages,
+        origine=repository.ORIGINE_RATTRAPE,
+        date_reception=champs["date_reception"],
+        commande=_commande_attestee(champs))
+    repository.cloturer_scan(
+        scan_id, repository.STATUT_SCAN_AUTO, confiance=verdict.confiance,
+        motif="BL créé automatiquement à l'arrivée de l'avis d'expédition.",
+        extraction_json=_trace(infos, verdict), id_bl=id_bl,
+        nb_pages=len(pages), traite_par=ACTEUR)
+    logger.info("Scan %d rattrapé : BL %s créé à l'arrivée de l'avis d'expédition",
+                scan_id, champs["numero"])
+    return True
+
+
+def rattraper_validations(progression: Progression = None, limite: int = 50,
+                          modules=None) -> dict:
+    """Crée les BL des scans « à valider » dont l'avis d'expédition est arrivé
+    depuis leur analyse. Appelé à la fin de l'analyse de la file et à la fin
+    de la synchronisation ERP.
+
+    Renvoie `{examines, rattrapes, erreurs}`. Une erreur sur un scan ne
+    concerne que lui : il reste à valider, verrou libéré."""
+    modules = modules or modules_reels()
+    repository = modules[2]
+    metriques = {"examines": 0, "rattrapes": 0, "erreurs": 0}
+    try:
+        # Les avis viennent peut-être d'être synchronisés : pas de cache.
+        repository.vider_caches_referentiels()
+    except Exception:
+        pass
+    dpi = get_settings().scan_dpi
+    for sens in (repository.SENS_ACHAT, repository.SENS_VENTE):
+        try:
+            ids = repository.prendre_scans_a_rattraper(sens, ACTEUR, limite)
+        except Exception:
+            metriques["erreurs"] += 1
+            logger.exception("Rattrapage %s : lecture de la file impossible", sens)
+            continue
+        if ids:
+            _dire(progression, f"Rattrapage : {len(ids)} scan(s) à valider dont "
+                               "l'avis d'expédition est arrivé…")
+        for scan_id in ids:
+            metriques["examines"] += 1
+            cree = False
+            try:
+                cree = rattraper_un_scan(scan_id, modules, dpi)
+            except Exception:
+                metriques["erreurs"] += 1
+                logger.exception("Rattrapage du scan %s en échec", scan_id)
+            if cree:
+                metriques["rattrapes"] += 1
+            else:
+                try:
+                    repository.liberer_scan(scan_id)
+                except Exception:
+                    logger.exception("Verrou du scan %s non libéré", scan_id)
+    if metriques["examines"]:
+        logger.info("Rattrapage terminé : %s", metriques)
+    return metriques
 
 
 def reanalyser_lot(scan: dict, progression: Progression = None) -> str:

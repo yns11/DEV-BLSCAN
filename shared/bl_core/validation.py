@@ -26,6 +26,23 @@ def normalize_bl_number(value: str) -> str:
     return number
 
 
+def norme_commande(texte) -> str:
+    """Numéro de commande réduit à ses lettres et chiffres, en majuscules :
+    « po-1026 035228 » et « PO-1026035228 » se comparent égaux."""
+    return re.sub(r"[^A-Z0-9]", "", str(texte or "").upper())
+
+
+def avis_attendu(sens: str, commande) -> bool:
+    """Un avis d'expédition est-il attendu pour un BL de cette commande ?
+
+    Côté ACHAT, l'ERP n'émet d'avis que pour les commandes ouvertes
+    (contrats-cadres « CO-… ») : un BL rattaché à une autre commande ne sera
+    jamais rapproché, et n'est donc pas un écart. Sans commande connue, ou
+    côté VENTE, on ne peut rien exclure."""
+    cle = norme_commande(commande)
+    return not (sens == "ACHAT" and cle and not cle.startswith("CO"))
+
+
 def validate_pages(pages: list[bytes]) -> PageValidation:
     settings = get_settings()
     if not pages:

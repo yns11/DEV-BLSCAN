@@ -226,6 +226,10 @@ histoire = [
         ]),
         Spacer(1, 2 * mm),
         tableau([
+            ("Commande", "Facultatif. Si l'ERP connaît la commande (forme "
+                         "courte ou « PO-… »), elle est reconnue, désigne le "
+                         "tiers, et ses avis d'expédition sont proposés pour "
+                         "vérifier le numéro du BL."),
             ("Relancer la lecture", "Nouvelle lecture automatique, par exemple "
                                     "après l'ajout d'un fournisseur au "
                                     "référentiel."),
@@ -278,8 +282,10 @@ histoire = [
             "Cliquer sur une ligne fait apparaître les actions :",
         ]),
         tableau([
-            ("Voir les pages", "Les pages scannées du bordereau. Une page "
-                               "pivotée peut y être enregistrée ainsi."),
+            ("Voir les pages", "Les pages scannées, en grand : elles s'ouvrent "
+                               "entières, côte à côte. « Largeur » agrandit pour "
+                               "lire le détail. Une page pivotée peut y être "
+                               "enregistrée ainsi."),
             ("PDF", "Export du BL, prêt à transmettre."),
             ("Historique", "Toutes les modifications : quoi, par qui, quand."),
             ("Modifier", "Corriger un champ du BL."),
@@ -297,7 +303,12 @@ histoire = [
                                 "chaque scan. « Voir le scan » affiche ses pages ; "
                                 "un scan en erreur peut être remis dans la file."),
             ("Rapprochement", "BL et avis d'expédition face à face : ce qui a été "
-                              "annoncé sans être reçu, et l'inverse."),
+                              "annoncé sans être reçu, et l'inverse. Un BL d'achat "
+                              "d'une commande ponctuelle (hors « CO-… ») n'attend "
+                              "aucun avis et n'y figure pas."),
+            ("Rattrapage", "Un scan resté à valider faute d'avis d'expédition "
+                           "donne son BL tout seul dès que l'avis arrive, sauf "
+                           "si vous l'avez ouvert entre-temps."),
             ("Avis d'expédition", "Les livraisons et expéditions annoncées, "
                                   "venues de l'ERP. Les administrateurs "
                                   "peuvent les actualiser sans attendre."),

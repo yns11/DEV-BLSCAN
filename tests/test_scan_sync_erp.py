@@ -118,105 +118,172 @@ def _common():
     return common
 
 
-# Colonnes réelles de `siledi_item_line` chez eMotors qui touchent à une commande.
-COLONNES_REELLES = ["recid", "documentref", "itemid", "purchordernum", "orderid",
-                    "custordernum", "salesqty", "salesqty_uom", "salesprice",
-                    "netsalesprice", "packingslipid", "inventtransid"]
-
-
-def test_la_colonne_de_commande_de_vente_est_cherchee_pas_supposee():
-    """Incident réel : le job supposait `salesordernum`, absente de la table
-    de l'ERP — « CANNOT_RESOLVE_DATAFRAME_COLUMN ». Les colonnes à essayer
-    sont désormais prises parmi celles qui existent."""
-    candidates = _common().colonnes_commande_vente
-    # La table réelle : pas de `salesordernum`, mais deux candidates — et
-    # aucune des colonnes de quantité ou de prix « sales… ».
-    assert candidates(COLONNES_REELLES) == ["orderid", "custordernum"]
-    # Un nom explicite, s'il existe, passe devant ; la casse de la table est gardée.
-    assert candidates(COLONNES_REELLES + ["SalesId"])[0] == "SalesId"
-    assert candidates(["recid", "custsalesordernumber"]) == ["custsalesordernumber"]
-    assert candidates(["recid", "documentref", "purchordernum"]) == []
-    # Le paramètre du job tranche, s'il désigne une colonne qui existe.
-    assert candidates(COLONNES_REELLES, "CustOrderNum") == ["custordernum"]
-    assert candidates(COLONNES_REELLES, "colonne_absente") == []
-
-
-def test_la_colonne_retenue_est_celle_qui_retrouve_des_commandes():
-    meilleure = _common().meilleure_colonne
-    assert meilleure({"orderid": 0, "custordernum": 42}) == "custordernum"
-    assert meilleure({"orderid": 7, "custordernum": 7}) == "orderid"   # ordre de préférence
-    assert meilleure({"orderid": 0, "custordernum": 0}) == ""          # on ne devine pas
-    assert meilleure({}) == ""
-
-
-def test_le_job_n_echoue_plus_si_la_colonne_manque():
+def test_le_job_ne_suppose_plus_de_colonne_de_commande_de_vente():
+    """Incident réel : le job supposait une colonne `salesordernum` dans
+    `siledi_item_line` — « CANNOT_RESOLVE_DATAFRAME_COLUMN ». La ligne EDI ne
+    porte pas la commande de vente : on passe par `sales_line`, et le numéro
+    de BL des avis de vente est `documentid`."""
     source = (ROOT / "jobs" / "sync_referentiels_erp.py").read_text()
-    assert "lines.salesordernum" not in source
-    assert "lines[colonne_vente]" in source
-    assert '("sales_order_column", "")' in source
-    assert "choisir_commande_vente(" in source
+    assert "salesordernum" not in source
+    assert "sales_order_column" not in source
+    assert '"DespatchAdvice-Sales", "documentid"' in source
+    assert '"DespatchAdvice-Purchase", "documentreference1"' in source
+    assert "sales_line" in source and "inventtransid" in source
+    # Les tables d'historique acquièrent la colonne `commande` sans intervention.
+    assert '.option("mergeSchema", "true")' in source
 
 
+def test_la_synchro_rattrape_les_scans_a_valider():
+    """Fin de synchronisation : les scans dont l'avis vient d'arriver donnent
+    leur BL. Un échec du rattrapage ne fait pas échouer la synchronisation."""
+    source = (ROOT / "jobs" / "sync_referentiels_erp.py").read_text()
+    assert "pipeline.rattraper_validations()" in source
+    assert source.index("rattraper(args, workspace)") > source.index("SUCCEEDED")
+    corps = source[source.index("def rattraper(args, workspace)"):]
+    assert "except Exception:" in corps and "raise" not in corps.split('if __name__')[0]
+
+
+# ---------------------------------------------------------------------------
+# Lecture de l'ERP sur un vrai moteur Spark, avec un faux ERP
+# ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
-def spark():
-    pyspark = pytest.importorskip("pyspark")
+def spark(tmp_path_factory):
+    pytest.importorskip("pyspark")
     from pyspark.sql import SparkSession
+    entrepot = tmp_path_factory.mktemp("entrepot")
     session = (SparkSession.builder.master("local[1]").appName("test-sync")
                .config("spark.ui.enabled", "false")
-               .config("spark.sql.shuffle.partitions", "1").getOrCreate())
+               .config("spark.sql.shuffle.partitions", "1")
+               .config("spark.sql.warehouse.dir", str(entrepot))
+               .config("spark.driver.extraJavaOptions",
+                       f"-Dderby.system.home={entrepot}")
+               .getOrCreate())
     yield session
     session.stop()
 
 
-def _lignes_et_commandes(spark, lignes):
-    colonnes = "documentref long, orderid string, custordernum string, purchordernum string"
-    return (spark.createDataFrame(lignes, colonnes),
-            spark.createDataFrame([("CV0001", "C1", "C1 : Client un"),
-                                   ("CV0002", "C2", "C2 : Client deux")],
-                                  "salesid string, source_key string, name string"))
+def _job():
+    _common()
+    import sync_referentiels_erp
+    return sync_referentiels_erp
 
 
-def test_spark_choisit_la_colonne_d_apres_les_donnees(spark):
-    """Sur un vrai moteur Spark : la colonne retenue est celle dont les valeurs
-    sont des numéros de commande de vente, quel que soit son nom."""
-    common = _common()
-    candidates = ["orderid", "custordernum"]
-    # Cas 1 : le numéro de commande de vente est dans `orderid`.
-    lignes, commandes = _lignes_et_commandes(spark, [
-        (1, "CV0001", "REF-CLIENT-9", None), (1, "CV0001", "REF-CLIENT-9", None),
-        (2, "CV0002", None, None)])
-    assert common.choisir_commande_vente(lignes, commandes, candidates) == (
-        "orderid", {"orderid": 3, "custordernum": 0})
-    # Cas 2 : il est dans `custordernum`, `orderid` porte autre chose.
-    lignes, commandes = _lignes_et_commandes(spark, [
-        (1, "000123", "CV0001", None), (2, None, "CV0002", None)])
-    assert common.choisir_commande_vente(lignes, commandes, candidates) == (
-        "custordernum", {"orderid": 0, "custordernum": 2})
-    # Cas 3 : rien ne se rattache — pas de colonne, et de quoi diagnostiquer.
-    lignes, commandes = _lignes_et_commandes(spark, [(1, "000123", "REF-9", None)])
-    assert common.choisir_commande_vente(lignes, commandes, candidates) == (
-        "", {"orderid": 0, "custordernum": 0})
-    assert common.echantillon(lignes, "orderid") == ["000123"]
-    assert sorted(common.echantillon(commandes, "salesid")) == ["CV0001", "CV0002"]
-    assert common.choisir_commande_vente(lignes, commandes, []) == ("", {})
+def _table(spark, nom, schema, lignes):
+    spark.createDataFrame(lignes, schema).write.mode("overwrite").saveAsTable(nom)
 
 
-def test_spark_la_jointure_du_job_rattache_l_avis_au_client(spark):
-    """La jointure du job, telle qu'écrite, avec la colonne choisie."""
-    common = _common()
-    lines, sales_orders = _lignes_et_commandes(spark, [
-        (10, "CV0001", "X", None), (10, "CV0001", "X", None), (11, "CV0002", "Y", None),
-        (12, "INCONNUE", "Z", None), (99, None, None, "CO0001")])
-    edi_sales = spark.createDataFrame(
-        [(10, "BL-V-1"), (11, "BL-V-2"), (12, "BL-V-3")], "recid long, numero_bl string")
-    lignes_vente = lines.join(edi_sales, lines.documentref == edi_sales.recid, "left_semi")
-    assert lignes_vente.count() == 4                     # la ligne d'achat est écartée
-    colonne_vente, _ = common.choisir_commande_vente(
-        lignes_vente, sales_orders, ["orderid", "custordernum"])
-    resultat = (
-        lines.join(edi_sales, lines.documentref == edi_sales.recid)
-        .join(sales_orders, lines[colonne_vente] == sales_orders.salesid)
-        .select(edi_sales.numero_bl, sales_orders.source_key.alias("tiers_source_key"))
-        .dropDuplicates(["numero_bl"])
-    )
-    assert sorted(tuple(r) for r in resultat.collect()) == [("BL-V-1", "C1"), ("BL-V-2", "C2")]
+@pytest.fixture(scope="module")
+def faux_erp(spark):
+    """Un ERP minimal, aux normes de nommage eMotors."""
+    spark.sql("CREATE DATABASE IF NOT EXISTS erp")
+    _table(spark, "erp.purch_table",
+           "purchid string, npeorderref string, orderaccount string, purchname string", [
+               ("CO-000001", None, "S-001", "ACME"),
+               ("CO-000002", None, "S-001", "ACME SARL"),       # même fournisseur, autre libellé
+               ("035228", "PO-1026035228", "S-002", "BETA"),     # ponctuelle, article de production
+               ("035229", "PO-1026035229", "S-003", "GAMMA"),    # ponctuelle, hors production
+               ("R01362", "30190540", "S-002", "BETA"),          # retour fournisseur
+               ("035230", "PO-1026035230", None, "SANS COMPTE")])
+    _table(spark, "erp.purch_line", "purchid string, itemid string", [
+        ("035228", "P-00001046"), ("035228", "X-1"),
+        ("035229", "X-2"), ("R01362", "P-00362443"), ("CO-000001", "P-00001046")])
+    _table(spark, "erp.sales_table",
+           "salesid string, custaccount string, salesname string", [
+               ("NPEM-000062", "C-001", "CLIENT UN"),
+               ("PCO-000002", "C-002", "CLIENT DEUX")])
+    _table(spark, "erp.sales_line", "inventtransid string, salesid string", [
+        ("NPE-000000001", "NPEM-000062"), ("NPE-000000002", "PCO-000002"),
+        (None, "NPEM-000062")])
+    _table(spark, "erp.siledimessage",
+           "recid long, issuedatetime timestamp, integrationdate timestamp, "
+           "documentreference1 string, documentid string, messagestate long, "
+           "messagetype string", [
+               (1, _ts("2026-11-02"), _ts("2026-11-03"), "BL-A-1", "DOC-1", 2,
+                "DespatchAdvice-Purchase"),
+               (5, _ts("2026-10-01"), _ts("2026-10-02"), "BL-A-1", "DOC-0", 3,
+                "DespatchAdvice-Purchase"),                        # ancien message du même BL
+               (2, _ts("2026-11-04"), _ts("2026-11-05"), "BL-A-2", "DOC-2", 2,
+                "DespatchAdvice-Purchase"),                        # commande ponctuelle
+               (3, _ts("2026-11-06"), _ts("2026-11-07"), None, "BL-V-1", 2,
+                "DespatchAdvice-Sales"),
+               (4, _ts("2026-11-08"), _ts("2026-11-09"), None, "BL-V-2", 2,
+                "DespatchAdvice-Sales"),                           # ligne sans commande connue
+               (6, _ts("2026-11-08"), _ts("2026-11-09"), None, "  ", 2,
+                "DespatchAdvice-Sales")])
+    _table(spark, "erp.siledi_item_line",
+           "documentref long, purchordernum string, inventtransid string, "
+           "custordernum string, orderid string", [
+               (1, "CO-000001", None, None, None), (1, "CO-000001", None, None, None),
+               (1, "CO-000002", None, None, None),
+               (5, "CO-000002", None, None, None),
+               (2, "PO-1026035228", None, None, None),
+               (3, None, "NPE-000000001", "87328106", None),
+               (3, None, "NPE-000000001", "87328106", None),
+               (4, None, "NPE-INCONNU", "87328107", None),
+               (6, None, "NPE-000000002", None, None)])
+    return "erp"
+
+
+def _ts(jour):
+    import datetime
+    return datetime.datetime.fromisoformat(jour + "T08:00:00")
+
+
+def _lignes(dataframe, *colonnes):
+    return sorted(tuple(ligne[c] for c in colonnes) for ligne in dataframe.collect())
+
+
+def test_spark_fournisseurs_et_clients(spark, faux_erp):
+    sources = _job().lire_erp(spark, faux_erp)
+    # Commandes ouvertes, plus les ponctuelles portant un article P-00… ;
+    # un seul libellé par fournisseur, celui de sa commande ouverte la plus
+    # récente. S-003 (ponctuelle hors production) n'entre pas au référentiel.
+    assert _lignes(sources["suppliers"], "source_key", "name") == [
+        ("S-001", "S-001 : ACME SARL"), ("S-002", "S-002 : BETA")]
+    assert _lignes(sources["clients"], "source_key", "name") == [
+        ("C-001", "C-001 : CLIENT UN"), ("C-002", "C-002 : CLIENT DEUX")]
+
+
+def test_spark_avis_d_achat_des_seules_commandes_ouvertes(spark, faux_erp):
+    avis = _job().lire_erp(spark, faux_erp)["desadv_purchase"]
+    # BL-A-2 se rapporte à une commande ponctuelle : pas d'avis d'achat.
+    # BL-A-1 : dernier message, libellé canonique du fournisseur (et non celui
+    # de la commande), une seule commande retenue, toujours la même.
+    assert _lignes(avis, "numero_bl", "tiers_source_key", "nom_fournisseur",
+                   "commande", "statut_edi") == [
+        ("BL-A-1", "S-001", "S-001 : ACME SARL", "CO-000001", "OK")]
+    assert str(avis.collect()[0]["integrationdate"]) == "2026-11-03"
+
+
+def test_spark_avis_de_vente_par_documentid_et_sales_line(spark, faux_erp):
+    avis = _job().lire_erp(spark, faux_erp)["desadv_sales"]
+    # documentreference1 est vide pour les ventes : le numéro vient de
+    # documentid, et le client de inventtransid -> sales_line -> sales_table.
+    assert _lignes(avis, "numero_bl", "tiers_source_key", "nom_fournisseur",
+                   "commande") == [
+        ("BL-V-1", "C-001", "C-001 : CLIENT UN", "NPEM-000062")]
+    assert _job().lire_erp(spark, faux_erp, avec_ventes=False)["desadv_sales"] is None
+
+
+def test_spark_commandes_achat_et_vente(spark, faux_erp):
+    commandes = _job().lire_erp(spark, faux_erp)["commandes"]
+    assert _lignes(commandes.fillna(""), "sens", "commande", "commande_longue",
+                   "tiers_source_key") == [
+        ("ACHAT", "035228", "PO-1026035228", "S-002"),
+        ("ACHAT", "CO-000001", "", "S-001"),
+        ("ACHAT", "CO-000002", "", "S-001"),
+        ("ACHAT", "R01362", "30190540", "S-002"),
+        ("VENTE", "NPEM-000062", "", "C-001"),
+        ("VENTE", "PCO-000002", "", "C-002")]
+
+
+def test_spark_un_erp_incomplet_ne_fait_pas_echouer_le_job(spark, faux_erp):
+    """Sans `sales_line` ni `purch_line`, le job synchronise ce qu'il peut."""
+    spark.sql("CREATE DATABASE IF NOT EXISTS erp_partiel")
+    for table in ("purch_table", "sales_table", "siledimessage", "siledi_item_line"):
+        spark.table(f"erp.{table}").write.mode("overwrite").saveAsTable(
+            f"erp_partiel.{table}")
+    sources = _job().lire_erp(spark, "erp_partiel")
+    assert sources["desadv_sales"] is None
+    assert _lignes(sources["suppliers"], "source_key") == [("S-001",)]
+    assert _lignes(sources["desadv_purchase"], "numero_bl") == [("BL-A-1",)]

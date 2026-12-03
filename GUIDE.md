@@ -105,6 +105,7 @@ sql/migrations/V001__baseline_scan.sql
 sql/migrations/V002__scans_multi_bl.sql
 sql/migrations/V003__parametres.sql
 sql/migrations/V004__retrait_pla.sql
+sql/migrations/V005__commandes.sql
 ```
 
 `V001` est la baseline consolidée du schéma. `V002` ajoute à la file de scans
@@ -112,20 +113,28 @@ ce qu'il faut pour les **lots de plusieurs bordereaux** (§3.6). `V003` crée la
 table des **réglages** modifiables depuis l'application (§4.4) et lui donne
 les mêmes droits que la file de scans. `V004` **supprime la table `pla`**
 (protocole logistique, retiré de la solution) — c'est la seule migration
-destructive. Toutes sont **idempotentes** : ré-exécutables sans risque.
+destructive. `V005` crée la table des **commandes** de l'ERP, ajoute la
+colonne **`commande`** aux BL et aux avis d'expédition, et l'origine
+`SCAN_RATTRAPE` (§3.7 et §3.8). Toutes sont **idempotentes** :
+ré-exécutables sans risque.
 
 > **Installation déjà en service :** exécuter seulement les migrations qui
 > manquent, **avant** de déployer le nouveau code. Sans `V002`, le job
 > `traitement_scans` s'arrête au démarrage avec un message qui la réclame.
 > Sans `V003`, tout fonctionne sur les valeurs par défaut, mais l'onglet
-> Paramètres ne peut rien enregistrer et le signale.
+> Paramètres ne peut rien enregistrer et le signale. Sans `V005`, tout
+> fonctionne comme avant : le champ Commande et l'onglet Commandes sont
+> inactifs (un bandeau le rappelle aux administrateurs), le job de
+> synchronisation ne charge pas les commandes et le dit dans son journal.
 
 Elle crée le schéma `bl_scan` et, en plus des tables métier habituelles :
 
 | Objet | Rôle |
 |---|---|
 | `scans_recus` | File d'attente des scans : PDF source, métadonnées du mail, statut, extraction IA, motif de validation, verrou. |
-| `suivi_bl.origine` | `SCAN_AUTO` (créé par le pipeline), `SCAN_VALIDE` (validé par un gestionnaire), `MANUEL` (repli). |
+| `suivi_bl.origine` | `SCAN_AUTO` (créé par le pipeline), `SCAN_RATTRAPE` (créé par le pipeline à l'arrivée de l'avis d'expédition), `SCAN_VALIDE` (validé par un gestionnaire), `MANUEL` (repli). |
+| `commandes` | Commandes d'achat et de vente de l'ERP : identifiant court, forme longue imprimée (`PO-…`), compte du tiers. |
+| `suivi_bl.commande`, `base_desadv.commande` | Commande du BL (facultative) ; commande annoncée par l'avis d'expédition. |
 
 Pour un autre nom de schéma : rechercher/remplacer `bl_scan` dans le fichier et
 aligner `BL_PG_SCHEMA` dans `app.yaml` **et** le paramètre `pg_schema` des
@@ -574,6 +583,7 @@ Puis, par ordre de confiance décroissante :
 |---|---|---|
 | **`desadv`** | le numéro lu correspond à un **avis d'expédition actif** de l'ERP pour ce sens | ✅ **oui** |
 | **`code`** | pas de DESADV, mais un **code tiers** (`S-000000` / `C-000000`) reconnu au référentiel | ⚠️ seulement si `BL_SCAN_AUTO_SANS_DESADV=true` **et** date lisible sur le scan |
+| **`commande`** | pas de DESADV, mais un **numéro de commande** connu de l'ERP, qui désigne son tiers (§3.7) | ⚠️ mêmes conditions que `code` ; ❌ si le tiers lu et celui de la commande se contredisent |
 | **`nom`** | rapprochement sur la **raison sociale** seule | ❌ non |
 | **`aucun`** | tiers non identifié au référentiel | ❌ non |
 
@@ -687,6 +697,55 @@ lot et de ses pages : un job relancé ne recrée rien.
 **Un scan d'un seul bordereau** donne un seul groupe et se comporte comme
 avant. Seule différence : ses annexes éventuelles ne sont plus lues comme des
 pages du BL.
+
+## 3.7 La commande : une aide à la lecture, à l'identification et au rapprochement
+
+Le job de synchronisation charge les **commandes d'achat et de vente** de l'ERP
+(table `commandes`). Le modèle lit sur le bordereau le numéro de commande
+auquel il se rapporte, et la solution s'en sert de quatre façons.
+
+| Usage | Ce qui se passe |
+|---|---|
+| **Reconnaître la commande** | Le numéro lu est comparé aux commandes de l'ERP sans tenir compte de la casse ni des séparateurs, sous sa forme courte (`CO-000012`, `035228`, `NPEM-000062`) **ou longue** (`PO-1026035228`, avec ou sans « PO »). Reconnu, il est ramené à l'identifiant de l'ERP. |
+| **Identifier le tiers** | Une commande reconnue désigne son tiers aussi sûrement qu'un code tiers : utile quand l'en-tête du bordereau est illisible. La liste complète des tiers n'est alors plus soumise au modèle. Si le tiers lu et celui de la commande **se contredisent**, le scan part en validation avec l'explication. |
+| **Retrouver le numéro de BL** | Les avis d'expédition de la commande forment la liste la plus courte où chercher un numéro lu à un caractère près. À l'écran de validation, ils sont proposés sous le champ Commande. |
+| **Qualifier le rapprochement** | Côté **achat**, l'ERP n'émet d'avis d'expédition que pour les **commandes ouvertes** (`CO-…`). Un BL rattaché à une commande ponctuelle n'attend aucun avis : il n'apparaît pas dans « BL sans avis d'expédition », et sa colonne « Avis d'expédition » indique « non attendu ». Un BL sans commande reste dans le rapprochement. |
+
+Le champ **Commande** est **facultatif**. Il se saisit à la validation d'un
+scan et dans la fiche d'un BL ; une commande inconnue de l'ERP est enregistrée
+telle quelle. Sur un BL créé **sans intervention**, seule une commande attestée
+par l'ERP (celle de l'avis d'expédition, sinon la commande reconnue) est portée.
+
+La commande **ne remplace jamais l'avis d'expédition** : elle n'ouvre pas de
+nouvelle voie de création automatique tant que
+`BL_SCAN_AUTO_SANS_DESADV` est désactivé.
+
+## 3.8 Rattrapage des scans à valider
+
+Un scan part en validation à l'instant *t1* parce qu'aucun avis d'expédition
+ne porte son numéro ; à *t2*, l'avis est arrivé dans l'ERP. Le **rattrapage**
+rejoue alors la règle de décision sur la lecture **déjà enregistrée** — aucun
+appel au modèle — et crée le BL.
+
+* **Quand :** à la fin de chaque synchronisation ERP (c'est elle qui apporte
+  l'avis) et à la fin de chaque passage du job de traitement, y compris
+  « Analyser maintenant » depuis l'application.
+* **Quels scans :** ceux à l'état « À valider » dont le numéro lu correspond
+  désormais à un avis d'expédition actif du même sens (date de début de
+  rapprochement respectée), et dont le numéro n'est pas déjà pris par un BL.
+* **Jamais :** un scan qu'un gestionnaire a **ouvert** (verrou non expiré), un
+  lot à découper, un scan dont le PDF a été purgé.
+* **Garantie :** le BL n'est créé que sur la voie `desadv`. Le rattrapage
+  n'applique aucune autre voie, même si un réglage a changé depuis l'analyse.
+
+Le BL porte l'origine **`SCAN_RATTRAPE`** (« Automatique, à l'arrivée de
+l'avis » dans la grille), le scan passe à « BL créé automatiquement » avec le
+motif correspondant. La lecture de *t1* est réutilisée telle quelle : un numéro
+mal lu ne correspond à aucun avis, et le scan reste à valider.
+
+Tout BL créé depuis un scan est par ailleurs marqué **rapproché dès sa
+création** si un avis porte son numéro, sans attendre la synchronisation
+suivante.
 
 ---
 
@@ -861,9 +920,13 @@ qu'un scan.
 
 ## 4.4 Gestion et paramètres
 
-Une seule vue, à onglets : Fournisseurs, Clients, Gestionnaires, Portefeuilles,
-Adresses, Sites logistiques, Rôles, Qualité IA et **Paramètres**.
-Réservée aux administrateurs métier.
+Une seule vue, à onglets : Fournisseurs, Clients, **Commandes**,
+Gestionnaires, Portefeuilles, Adresses, Sites logistiques, Rôles, Qualité IA
+et **Paramètres**. Réservée aux administrateurs métier.
+
+L'onglet **Commandes** liste, en lecture seule, les commandes d'achat et de
+vente lues dans l'ERP (forme courte, forme longue, tiers, et si des avis
+d'expédition sont attendus pour elles).
 
 L'onglet **Paramètres** règle, pour l'application **et** pour les jobs :
 
@@ -1007,7 +1070,7 @@ shared/bl_core/          code partagé (source de vérité)
   composants/visionneuse/  visionneuse de pages (composant Streamlit, HTML seul)
 src/app_administration/  app + copie de bl_core + app.yaml + requirements.txt
 sql/migrations/          V001 (baseline), V002 (lots multi-BL), V003 (réglages),
-                         V004 (retrait du PLA)
+                         V004 (retrait du PLA), V005 (commandes, rattrapage)
 sql/simulation/          suppression du jeu de données de simulation
 jobs/                    ingestion, traitement, sync ERP, maintenance,
                          simulation + README + parametres_locaux.exemple.json
