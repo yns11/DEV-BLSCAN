@@ -133,6 +133,8 @@ def _prompt(tiers_libelle: str, contexte: Optional[dict] = None) -> str:
         f'- "commande" : le numéro de commande auquel le BL se rapporte — '
         f"{formats_commande} (mentions « commande », « votre commande », "
         "« PO », « order », « Bestellung »). Recopie-le tel qu'il est écrit. "
+        "Un suffixe de livraison comme « -1 » ou « -2 » peut suivre le numéro "
+        "(« PO-1026035228-1 ») : recopie-le aussi, il sera retiré ensuite. "
         "Ce n'est NI le numéro du BL, NI un numéro de facture, de colis ou "
         'd\'article ; sinon "".\n'
         "Si une information est absente ou illisible, mets une chaîne vide."

@@ -1628,8 +1628,7 @@ def vue_validation_scans() -> None:
         if id_lot is not None:
             st.caption(f"📑 Bordereau {meta.get('rang', '?')} sur "
                        f"{meta.get('total', '?')} d'un lot — pages "
-                       f"{detail.get('page_debut')} à {detail.get('page_fin')} "
-                       "du scan d'origine.")
+                       f"{_pages_du_lot(detail)} du scan d'origine.")
         if detail.get("motif_validation"):
             st.warning(f"**Pourquoi cette validation :** "
                        f"{detail['motif_validation']}")
@@ -1811,14 +1810,29 @@ _PASTILLES = ["🟦", "🟩", "🟪", "🟧"]
 _PAGES_PAR_LIGNE = 6
 
 
+def _pages_du_lot(ligne) -> str:
+    """Pages du scan d'origine qui composent un bordereau issu d'un lot :
+    « 3-4 », ou « 1-2, 5 » si un gestionnaire a déplacé des pages."""
+    meta = ligne.get("decoupage")
+    liste = meta.get("pages") if isinstance(meta, dict) else None
+    if liste:
+        try:
+            return segmentation.libelle_pages(liste)
+        except (TypeError, ValueError):
+            pass
+    debut, fin = ligne.get("page_debut"), ligne.get("page_fin")
+    if debut is None or pd.isna(debut):
+        return ""
+    return str(int(debut)) if int(debut) == int(fin) else f"{int(debut)}-{int(fin)}"
+
+
 def _nature_scan(ligne) -> str:
     """Ce qu'il y a à faire sur une ligne de la file."""
     if ligne.get("statut") == repository.STATUT_SCAN_A_DECOUPER:
         return "✂️ Lot à découper"
     parent = ligne.get("id_parent")
     if parent is not None and not pd.isna(parent):
-        debut, fin = ligne.get("page_debut"), ligne.get("page_fin")
-        return f"📑 BL d'un lot (p. {int(debut)}-{int(fin)})"
+        return f"📑 BL d'un lot (p. {_pages_du_lot(ligne)})"
     return "📄 BL à valider"
 
 
@@ -1831,16 +1845,22 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
     scan_id = int(detail["id"])
     trace = detail.get("decoupage") or {}
     fiches = segmentation.fiches_depuis_json(trace.get("fiches"), len(pages))
-    proposition_debuts = set(trace.get("debuts") or []) | {0}
     proposition_ecartees = set(trace.get("ecartees") or [])
 
-    # Les cases à cocher sont indexées par « essai » : l'incrémenter les
-    # recrée toutes à leur valeur d'origine (« Revenir à la proposition »).
+    # L'état de l'écran : les GROUPES de pages (un par bordereau, pages dans
+    # l'ordre voulu), que le gestionnaire remanie — coupes et déplacements.
+    # Il part de la proposition enregistrée avec le lot. Les cases « Écarter »
+    # sont indexées par « essai » : l'incrémenter les recrée à leur valeur
+    # d'origine (« Revenir à la proposition »).
     etat = st.session_state.setdefault("decoupage_etat", {})
     if etat.get("scan") != scan_id:
         etat.clear()
         etat.update(scan=scan_id, essai=0)
+    if "groupes" not in etat:
+        etat["groupes"] = segmentation.groupes_initiaux(
+            len(pages), set(trace.get("debuts") or []) | {0}, trace.get("ordre"))
     essai = etat["essai"]
+    groupes = etat["groupes"]
 
     def _cle(nom: str, index: int) -> str:
         return f"dec_{nom}_{scan_id}_{essai}_{index}"
@@ -1848,13 +1868,42 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
     def _coche(nom: str, index: int, defaut: bool) -> bool:
         return bool(st.session_state.get(_cle(nom, index), defaut))
 
-    debuts = {i for i in range(len(pages))
-              if i == 0 or _coche("debut", i, i in proposition_debuts)}
+    # Les remaniements passent par des rappels (`on_click` / `on_change`) :
+    # ils s'exécutent avant le rendu, qui affiche donc toujours l'état à jour.
+    def _remanier(operation, *arguments) -> None:
+        try:
+            etat["groupes"] = operation(etat["groupes"], *arguments)
+        except ValueError:
+            pass                      # page ou groupe disparu entre deux clics
+
+    def _basculer_coupe(page: int) -> None:
+        _remanier(segmentation.couper_avant
+                  if st.session_state.get(_cle("debut", page))
+                  else segmentation.reunir_au_precedent, page)
+
+    def _ranger(page: int, rangs: dict) -> None:
+        # `rangs` : du n° de bordereau affiché au groupe de l'écran, tels que
+        # le gestionnaire les voyait en choisissant.
+        choix = st.session_state.get(_cle("vers", page))
+        if choix is not None:
+            _remanier(segmentation.deplacer_vers, page,
+                      None if choix == "nouveau" else rangs.get(int(choix)))
+
     ecartees = {i for i in range(len(pages))
                 if _coche("ecart", i, i in proposition_ecartees)}
-    decoupage = segmentation.recomposer(fiches, debuts, ecartees)
+    decoupage = segmentation.composer(fiches, groupes, ecartees)
     groupe_de = {page: rang for rang, segment in enumerate(decoupage.segments)
                  for page in segment.pages}
+    # Rang, parmi les groupes de l'écran, de chaque bordereau obtenu : un
+    # groupe entièrement écarté ne donne pas de bordereau.
+    rang_ecran = {}
+    for rang, groupe in enumerate(groupes):
+        retenues = [page for page in groupe if page not in ecartees]
+        if retenues:
+            rang_ecran[groupe_de[retenues[0]]] = rang
+    ordre = [page for groupe in groupes for page in groupe]
+    premieres = {groupe[0] for groupe in groupes}
+    deplace = ordre != sorted(ordre)
 
     ui.afficher_etapes(2, ETAPES_DECOUPAGE)
     st.markdown(f"#### Lot « {detail['nom_fichier']} » · {len(pages)} pages")
@@ -1862,7 +1911,8 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
                f"{detail['expediteur'] or '—'}. Ce scan contient plusieurs "
                "bordereaux : cochez **« Nouveau BL ici »** sur la première page "
                "de chacun. Une annexe (lettre de voiture…) reste avec le BL "
-               "qui la précède.")
+               "qui la précède. Les pages d'un même bordereau sont séparées "
+               "dans la pile ? Déplacez-les avec **◀ ▶** ou **« Ranger dans… »**.")
     if detail.get("motif_validation"):
         st.warning(f"**Pourquoi cette confirmation :** "
                    f"{detail['motif_validation']}")
@@ -1886,10 +1936,34 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
                                 "les coupes, puis confirmez.")
         st.rerun()
 
-    for debut_ligne in range(0, len(pages), _PAGES_PAR_LIGNE):
+    # Même numéro lu dans deux groupes : le plus souvent un bordereau dont les
+    # pages ont été séparées dans la pile. Un clic les réunit.
+    reunis = segmentation.regrouper_par_numero(fiches, groupes, ecartees)
+    if reunis != groupes:
+        with st.container(border=True):
+            st.markdown("🧲 **Un même numéro de BL apparaît dans plusieurs "
+                        "groupes de pages.** Si c'est un seul bordereau dont les "
+                        "pages ont été séparées dans la pile, réunissez-les :")
+            st.button("🧲 Réunir les pages de même numéro", type="primary",
+                      key=f"dec_reunir_{scan_id}_{essai}", disabled=LECTURE_SEULE,
+                      on_click=lambda: etat.update(groupes=reunis),
+                      help="Les pages du second groupe rejoignent le premier, à "
+                           "sa suite. Vous pouvez ensuite les réordonner avec "
+                           "◀ ▶. S'il s'agit de deux exemplaires du même "
+                           "bordereau, écartez plutôt les pages en double.")
+    if deplace:
+        st.info("↔️ Des pages ont été déplacées : elles sont présentées dans "
+                "leur nouvel ordre, et chaque BL sera enregistré ainsi. "
+                "« Revenir à la proposition » annule les déplacements.")
+
+    # Les pages sont présentées dans l'ORDRE DES GROUPES : un déplacement se
+    # voit aussitôt.
+    cibles = {str(rang): f"{_PASTILLES[rang % len(_PASTILLES)]} BL {rang + 1} — "
+                         f"{segment.etendue()}"
+              for rang, segment in enumerate(decoupage.segments)}
+    for debut_ligne in range(0, len(ordre), _PAGES_PAR_LIGNE):
         colonnes = st.columns(_PAGES_PAR_LIGNE)
-        for position, index in enumerate(
-                range(debut_ligne, min(debut_ligne + _PAGES_PAR_LIGNE, len(pages)))):
+        for position, index in enumerate(ordre[debut_ligne:debut_ligne + _PAGES_PAR_LIGNE]):
             # Cadre : une page blanche sur fond blanc ne se distinguerait pas.
             with colonnes[position], st.container(border=True):
                 rang = groupe_de.get(index)
@@ -1898,9 +1972,41 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
                 st.markdown(f"**Page {index + 1}** · {appartenance}")
                 st.image(pages[index], width="stretch")
                 st.caption(fiches[index].libelle())
+                # La case reflète les groupes : elle est recalée avant d'être
+                # dessinée (une page déplacée peut ouvrir ou non un BL).
+                st.session_state[_cle("debut", index)] = index in premieres
                 st.checkbox("✂️ Nouveau BL ici", key=_cle("debut", index),
-                            value=index in proposition_debuts,
-                            disabled=index == 0 or LECTURE_SEULE)
+                            disabled=index == ordre[0] or LECTURE_SEULE,
+                            on_change=_basculer_coupe, args=(index,))
+                with st.container(horizontal=True, gap="small"):
+                    st.button("◀", key=_cle("avant", index),
+                              disabled=LECTURE_SEULE or index == ordre[0]
+                              and len(groupes[0]) == 1,
+                              on_click=_remanier,
+                              args=(segmentation.deplacer_d_un_cran, index, -1),
+                              help="Avance la page d'un cran : avant sa voisine, "
+                                   "ou à la fin du BL précédent.")
+                    st.button("▶", key=_cle("apres", index),
+                              disabled=LECTURE_SEULE or index == ordre[-1]
+                              and len(groupes[-1]) == 1,
+                              on_click=_remanier,
+                              args=(segmentation.deplacer_d_un_cran, index, 1),
+                              help="Recule la page d'un cran : après sa voisine, "
+                                   "ou au début du BL suivant.")
+                    with st.popover("Ranger dans…", disabled=LECTURE_SEULE,
+                                    help="Déplace la page directement dans un "
+                                         "autre bordereau."):
+                        options = [c for c in cibles
+                                   if rang is None or int(c) != rang] + ["nouveau"]
+                        st.radio(
+                            f"Ranger la page {index + 1} à la fin de :", options,
+                            index=None, key=_cle("vers", index),
+                            format_func=lambda c: (
+                                "➕ Un nouveau BL, en fin de lot" if c == "nouveau"
+                                else cibles[c]))
+                        st.button("Déplacer la page", key=_cle("ranger", index),
+                                  type="primary", on_click=_ranger,
+                                  args=(index, rang_ecran))
                 st.checkbox("Écarter la page", key=_cle("ecart", index),
                             value=index in proposition_ecartees,
                             disabled=LECTURE_SEULE,
@@ -1941,9 +2047,11 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
             charges = segmentation.charges_segments(
                 decoupage,
                 lambda index: scan_pdf.extraire_pages(detail["contenu"], index))
+            # `debuts` et `ordre` suffisent à rouvrir l'écran sur ce découpage
+            # si le lot est repris plus tard (« Revoir le découpage du lot »).
             repository.creer_segments(
                 scan_id, charges, utilisateur,
-                {**trace, "debuts": decoupage.debuts,
+                {**trace, "debuts": sorted(premieres), "ordre": ordre,
                  "ecartees": sorted(ecartees), "confirme_par": utilisateur})
         except Exception as exc:
             st.error(f"Découpage impossible : {exc}")
@@ -1961,8 +2069,11 @@ def ecran_decoupage(detail: dict, pages: list[bytes]) -> None:
                    if PEUT_LANCER_PIPELINE else
                    " Cela prend 10 minutes au plus."))
             st.rerun()
-    if actions[1].button("↩️ Revenir à la proposition", width="stretch"):
+    if actions[1].button("↩️ Revenir à la proposition", width="stretch",
+                         help="Annule vos coupes, vos déplacements de pages et "
+                              "vos pages écartées."):
         etat["essai"] = essai + 1
+        etat.pop("groupes", None)
         st.rerun()
     if actions[2].button("🗑️ Écarter", width="stretch", disabled=LECTURE_SEULE,
                          key=f"dec_ecarter_{scan_id}"):
@@ -2039,7 +2150,7 @@ def _lot_scan(ligne) -> str:
         return "lot"
     parent = ligne.get("id_parent")
     if parent is not None and not pd.isna(parent):
-        return f"p. {int(ligne.get('page_debut'))}-{int(ligne.get('page_fin'))}"
+        return f"p. {_pages_du_lot(ligne)}"
     return ""
 
 
@@ -2429,8 +2540,7 @@ def dialog_voir_scan(scan_id: int) -> None:
         if fils is not None and not fils.empty:
             st.markdown("**Ce que ce lot est devenu :**")
             st.dataframe(pd.DataFrame({
-                "Pages": [f"{int(d)}-{int(f)}" for d, f in
-                          zip(fils["page_debut"], fils["page_fin"])],
+                "Pages": [_pages_du_lot(ligne) for _, ligne in fils.iterrows()],
                 "Où il en est": fils["statut"].map(repository.libelle_statut_scan),
                 "Motif": fils["motif_validation"].fillna(""),
             }), hide_index=True, width="stretch")
@@ -2450,7 +2560,12 @@ def dialog_voir_scan(scan_id: int) -> None:
         debut = scan.get("page_debut")
         etiquettes = None
         if lot.startswith("p.") and debut is not None and not pd.isna(debut):
-            etiquettes = [f"Page {i + 1} / {len(pages)} — page {int(debut) + i} "
+            # Pages d'origine : la liste enregistrée au découpage (des pages
+            # ont pu être déplacées), à défaut la suite à partir de la première.
+            meta_pages = (scan.get("decoupage") or {}).get("pages") or []
+            origine = (list(meta_pages) if len(meta_pages) == len(pages)
+                       else [int(debut) + i for i in range(len(pages))])
+            etiquettes = [f"Page {i + 1} / {len(pages)} — page {origine[i]} "
                           "du scan d'origine" for i in range(len(pages))]
         ui.visionneuse_images(pages, scan.get("nom_fichier") or "Scan",
                               etiquettes=etiquettes, reserve=260,

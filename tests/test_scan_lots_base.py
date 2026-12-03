@@ -445,6 +445,11 @@ def test_commande_reconnue_tiers_et_ecarts(env):
     for saisie in ("TST035228", "po-tst1026035228", "PO TST 1026 035228",
                    "TST1026035228", " tst035228 "):
         assert repository.chercher_commande(saisie, "ACHAT") == attendu, saisie
+    # Suffixe de livraison (-1, -2…) ajouté sur les bordereaux, absent de l'ERP.
+    for saisie in ("PO-TST1026035228-1", "po-tst1026035228 - 2", "TST1026035228-3",
+                   "TST035228-1", "PO-TST1026035228/12"):
+        assert repository.chercher_commande(saisie, "ACHAT") == attendu, saisie
+    assert repository.chercher_commande("PO-TST1026035228-123", "ACHAT") is None
     assert repository.chercher_commande("CO-TST01", "ACHAT")["commande"] == "CO-TST01"
     assert repository.chercher_commande("TST035228", "VENTE") is None
     assert repository.chercher_commande("TST999999", "ACHAT") is None
@@ -454,7 +459,7 @@ def test_commande_reconnue_tiers_et_ecarts(env):
         "commande": "NPEM-TST062", "commande_longue": "", "tiers": None}
 
     # Le modèle ne lit pas le tiers, mais lit la commande (forme longue).
-    F, G = PREFIXE + "F6", PREFIXE + "G7"
+    F, G, H = PREFIXE + "F6", PREFIXE + "G7", PREFIXE + "H8"
     modele = _modele_qui_lit(extraction, [
         {"numero_bl": F, "commande": "PO-TST1026035228"},
         {"numero_bl": G, "commande": "CO-TST01", "tiers": "Fournisseur Essai"}])
@@ -481,15 +486,29 @@ def test_commande_reconnue_tiers_et_ecarts(env):
             id_bl=f"tst-{numero}", numero_bl=numero, nom_fournisseur=TIERS,
             type_operation="RECEPTION", utilisateur="gestionnaire@essai",
             pages=[b"\xff\xd8page"], origine="SCAN_VALIDE", commande=commande)
+    # Une commande PO inconnue de l'ERP est enregistrée sans son suffixe.
+    repository.creer_bl_depuis_scan(
+        id_bl=f"tst-{PREFIXE}I9", numero_bl=PREFIXE + "I9", nom_fournisseur=TIERS,
+        type_operation="RECEPTION", utilisateur="gestionnaire@essai",
+        pages=[b"\xff\xd8page"], origine="SCAN_VALIDE", commande="PO-1099999999-2")
+    repository.mettre_a_jour_bl(f"tst-{H}", {"commande": "po 1088888888 - 1"},
+                                "gestionnaire@essai")
+    with psycopg.connect(DSN) as cx:
+        assert dict(cx.execute(
+            "SELECT numero_bl, commande FROM bl_scan.suivi_bl WHERE id_bl IN (%s, %s)",
+            (f"tst-{PREFIXE}I9", f"tst-{H}")).fetchall()) == {
+                PREFIXE + "I9": "PO-1099999999", H: "po 1088888888"}
+    repository.mettre_a_jour_bl(f"tst-{H}", {"commande": ""}, "gestionnaire@essai")
     df, total = repository.rechercher_bl(numero=PREFIXE, commande="tst0352")
     assert total == 1 and df["commande"].tolist() == ["TST035228"]
     df, _ = repository.rechercher_bl(numero=PREFIXE)
-    assert sorted(c or "" for c in df["commande"]) == ["", "CO-TST01", "TST035228"]
+    assert sorted(c or "" for c in df["commande"]) == [
+        "", "CO-TST01", "PO-1099999999", "TST035228"]
 
     # Écarts : le BL de la commande ponctuelle n'attend aucun avis.
     bl_sans, _avis = repository.lire_ecarts("ACHAT", fournisseur="fournisseur essai")
     numeros = set(bl_sans["numero_bl"])
-    assert F not in numeros and {G, PREFIXE + "H8"} <= numeros
+    assert F not in numeros and {G, H} <= numeros
     assert bl_sans.set_index("numero_bl").loc[G, "commande"] == "CO-TST01"
 
     # Corriger la commande d'un BL : tracé, et l'écart suit.
@@ -514,3 +533,81 @@ def test_commande_reconnue_tiers_et_ecarts(env):
     avis = repository.lire_desadv("ACHAT", numero=PREFIXE, commande="co-tst")
     assert avis["numero_bl"].tolist() == [PREFIXE + "A1"]
     assert not repository.lire_commandes("ACHAT", texte="tst035").empty
+
+
+def test_un_bordereau_aux_pages_separees_est_reuni_par_un_gestionnaire(env):
+    """La pile contient A (2 pages), B, puis la 3e page de A : le lot part en
+    confirmation, le gestionnaire réunit les pages de A, et chaque BL est créé
+    avec SES pages — dans l'ordre choisi."""
+    psycopg = env
+    from bl_core import pipeline as job
+    importlib.reload(job)
+    from bl_core import decision, extraction, repository, scan_pdf, segmentation
+
+    A, B = PREFIXE + "A1", PREFIXE + "B2"           # tous deux ont un avis d'expédition
+    plan = [(A, "1/3", True), (A, "2/3", False), (B, "1/1", True), (A, "3/3", False)]
+    lot = _pdf([f"bl {numero} {page}" for numero, page, _ in plan])
+    images = scan_pdf.rasteriser(lot)
+    fiche_de = {image: {"type": "bl", "numero_bl": numero, "page": page, "debut": debut}
+                for image, (numero, page, debut) in zip(images, plan)}
+    numero_de = {image: numero for image, (numero, _p, _d) in zip(images, plan)}
+    modele = types.SimpleNamespace(
+        ficher_page=lambda image, client=None: fiche_de[image],
+        extraire_infos_bl=lambda pages, tiers, ref: {
+            **{c: "" for c in extraction.CHAMPS_ATTENDUS},
+            "numero_bl": numero_de[pages[0]]},
+        endpoint_configure=lambda: "simule", Referentiel=extraction.Referentiel,
+        CHAMPS_ATTENDUS=extraction.CHAMPS_ATTENDUS)
+    modules = (decision, modele, repository, scan_pdf, segmentation)
+
+    parent = repository.enregistrer_scan(
+        "tstlot:melange", "MAIL", "copieur@essai", "scans-bl-reception@essai",
+        "Scan", "melange.pdf", lot, 4, "ACHAT", RECU)
+    metriques = job.traiter_la_file(repository, modules, 150, max_scans=20)
+    assert metriques["lots_a_decouper"] == 1 and metriques["crees_auto"] == 0
+    detail = repository.telecharger_scan(parent)
+    assert "apparaît dans deux groupes" in detail["motif_validation"]
+
+    # Le gestionnaire : « Réunir les pages de même numéro », puis confirme.
+    trace = detail["decoupage"]
+    fiches = segmentation.fiches_depuis_json(trace["fiches"], 4)
+    depart = segmentation.groupes_initiaux(4, set(trace["debuts"]) | {0})
+    reunis = segmentation.regrouper_par_numero(fiches, depart)
+    assert reunis == [[0, 1, 3], [2]]
+    decoupage = segmentation.composer(fiches, reunis)
+    assert not decoupage.incertitudes
+    charges = segmentation.charges_segments(
+        decoupage, lambda index: scan_pdf.extraire_pages(lot, index))
+    repository.creer_segments(
+        parent, charges, "gestionnaire@essai",
+        {**trace, "debuts": [0, 2], "ordre": [0, 1, 3, 2]})
+    # Rejouer la confirmation ne crée rien de plus (clé d'idempotence).
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute("UPDATE bl_scan.scans_recus SET statut = 'A_DECOUPER' WHERE id = %s",
+                   (parent,))
+    assert repository.creer_segments(parent, charges, "gestionnaire@essai") == []
+
+    metriques = job.traiter_la_file(repository, modules, 150, max_scans=20)
+    assert (metriques["scans"], metriques["crees_auto"]) == (2, 2)
+    with psycopg.connect(DSN) as cx:
+        fils = cx.execute(
+            "SELECT nom_fichier, page_debut, page_fin, nb_pages, decoupage->'pages', statut "
+            "FROM bl_scan.scans_recus WHERE id_parent = %s ORDER BY page_debut",
+            (parent,)).fetchall()
+        assert fils == [("melange [p. 1-2, 4].pdf", 1, 4, 3, [1, 2, 4], "TRAITE_AUTO"),
+                        ("melange [p. 3].pdf", 3, 3, 1, [3], "TRAITE_AUTO")]
+        pages_bl = dict(cx.execute(
+            "SELECT b.numero_bl, count(p.*) FROM bl_scan.suivi_bl b "
+            "JOIN bl_scan.pieces_jointes_bl p ON p.id_bl = b.id_bl "
+            "WHERE b.numero_bl LIKE %s GROUP BY 1", (PREFIXE + "%",)).fetchall())
+        assert pages_bl == {A: 3, B: 1}
+        # Les pages du BL A sont celles du scan, dans l'ordre choisi : 1, 2, 4.
+        contenus = [bytes(c) for c, in cx.execute(
+            "SELECT p.contenu FROM bl_scan.pieces_jointes_bl p JOIN bl_scan.suivi_bl b "
+            "ON b.id_bl = p.id_bl WHERE b.numero_bl = %s ORDER BY p.index_page", (A,))]
+    attendues = scan_pdf.rasteriser(scan_pdf.extraire_pages(lot, [0, 1, 3]))
+    assert contenus == attendues
+    # Le lot, repris plus tard, se rouvre sur le découpage confirmé.
+    relu = repository.telecharger_scan(parent)["decoupage"]
+    assert segmentation.groupes_initiaux(4, set(relu["debuts"]) | {0}, relu["ordre"]) == [
+        [0, 1, 3], [2]]

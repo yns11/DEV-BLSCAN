@@ -227,7 +227,8 @@ histoire = [
         Spacer(1, 2 * mm),
         tableau([
             ("Commande", "Facultatif. Si l'ERP connaît la commande (forme "
-                         "courte ou « PO-… »), elle est reconnue, désigne le "
+                         "courte ou « PO-… », suffixe -1, -2… ignoré), elle "
+                         "est reconnue, désigne le "
                          "tiers, et ses avis d'expédition sont proposés pour "
                          "vérifier le numéro du BL."),
             ("Relancer la lecture", "Nouvelle lecture automatique, par exemple "
@@ -252,6 +253,13 @@ histoire = [
         tableau([
             ("Nouveau BL ici", "À cocher sur la première page de chaque bordereau. "
                                "Décocher réunit la page au BL précédent."),
+            ("◀ ▶ et Ranger dans…", "Déplacent une page : d'un cran, ou "
+                                     "directement dans un autre BL. Pour un "
+                                     "bordereau dont les pages sont séparées "
+                                     "dans la pile."),
+            ("Réunir les pages de même numéro", "Proposé quand un numéro de BL "
+                                                "apparaît dans deux groupes : "
+                                                "rassemble ses pages en un clic."),
             ("Écarter la page", "Page blanche ou document étranger : elle "
                                 "n'entrera dans aucun BL."),
             ("Confirmer le découpage", "Chaque bordereau part ensuite dans le "

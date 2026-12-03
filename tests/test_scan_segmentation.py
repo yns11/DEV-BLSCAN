@@ -340,3 +340,137 @@ def test_trace_json_relisible():
 def test_trace_absente_ne_bloque_pas_lecran():
     relues = seg.fiches_depuis_json(None, 3)
     assert [f.type for f in relues] == [seg.TYPE_ILLISIBLE] * 3
+
+
+# ---------------------------------------------------------------------------
+# Pages déplacées par un gestionnaire
+# ---------------------------------------------------------------------------
+# Un bordereau dont les pages ont été séparées dans la pile : A (2 pages),
+# puis B, puis la 3e page de A, puis C.
+LOT_MELANGE = [
+    ("bl", "A-100", "1/3"), ("bl", "A-100", "2/3"),
+    ("bl", "B-200", "1/1"),
+    ("bl", "A-100", "3/3", False),
+    ("bl", "C-300", "1/1"),
+]
+
+
+def _numeros(liste):
+    """Groupes en numérotation humaine (pages à partir de 1)."""
+    return [[p + 1 for p in g] for g in liste]
+
+
+def test_le_meme_numero_dans_deux_groupes_est_signale_puis_reuni():
+    pages = fiches(*LOT_MELANGE)
+    depart = seg.groupes_initiaux(5, {0, 2, 3, 4})
+    assert _numeros(depart) == [[1, 2], [3], [4], [5]]
+    assert any("A-100 apparaît dans deux groupes" in a
+               for a in seg.composer(pages, depart).incertitudes)
+
+    reunis = seg.regrouper_par_numero(pages, depart)
+    assert _numeros(reunis) == [[1, 2, 4], [3], [5]]
+    d = seg.composer(pages, reunis)
+    assert groupes(d) == [[1, 2, 4], [3], [5]]
+    assert [s.numero for s in d.segments] == ["A-100", "B-200", "C-300"]
+    assert not d.incertitudes                       # plus rien à signaler
+    assert seg.regrouper_par_numero(pages, reunis) == reunis      # stable
+    # Le groupe réuni se décrit par ses pages réelles, pas par « 1 à 4 ».
+    assert d.segments[0].etendue() == "pages 1-2, 4"
+    assert (d.segments[0].page_debut, d.segments[0].page_fin) == (1, 4)
+    assert not d.segments[0].consecutif and d.segments[1].consecutif
+
+
+def test_reunir_ne_touche_pas_les_groupes_sans_numero_ni_les_pages_ecartees():
+    pages = fiches(("bl", "A-100", "1/2"), "suite", ("bl", "B-200", "1/1"),
+                   "suite", ("bl", "A-100", "2/2", False))
+    depart = [[0], [1], [2], [3], [4]]
+    assert _numeros(seg.regrouper_par_numero(pages, depart)) == [[1, 5], [2], [3], [4]]
+    # La page 5, écartée, ne fait plus du dernier groupe un « A-100 ».
+    assert seg.regrouper_par_numero(pages, depart, ecartees={4}) == depart
+
+
+def test_deplacer_une_page_d_un_cran():
+    g = [[0, 1], [2], [3], [4]]
+    # En bordure : la page passe dans le bordereau voisin.
+    assert seg.deplacer_d_un_cran(g, 3, -1) == [[0, 1], [2, 3], [4]]
+    assert seg.deplacer_d_un_cran(g, 1, +1) == [[0], [1, 2], [3], [4]]
+    # À l'intérieur d'un bordereau : elle échange sa place avec sa voisine.
+    assert seg.deplacer_d_un_cran([[0, 1, 2]], 1, -1) == [[1, 0, 2]]
+    assert seg.deplacer_d_un_cran([[0, 1, 2]], 1, +1) == [[0, 2, 1]]
+    # Aux extrémités du lot : elle forme un bordereau à elle seule.
+    assert seg.deplacer_d_un_cran([[0, 1], [2]], 0, -1) == [[0], [1], [2]]
+    assert seg.deplacer_d_un_cran([[0], [1, 2]], 2, +1) == [[0], [1], [2]]
+    # Seule dans le premier ou le dernier bordereau : rien à faire.
+    assert seg.deplacer_d_un_cran([[0], [1]], 0, -1) == [[0], [1]]
+    assert seg.deplacer_d_un_cran([[0], [1]], 1, +1) == [[0], [1]]
+    assert g == [[0, 1], [2], [3], [4]]             # l'original est intact
+
+
+def test_ranger_une_page_dans_un_autre_bordereau():
+    g = [[0, 1], [2], [3], [4]]
+    assert seg.deplacer_vers(g, 3, 0) == [[0, 1, 3], [2], [4]]     # le cas visé
+    assert seg.deplacer_vers(g, 0, 2) == [[1], [2], [3, 0], [4]]
+    assert seg.deplacer_vers(g, 1, None) == [[0], [2], [3], [4], [1]]
+    assert seg.deplacer_vers(g, 1, 0) == g                         # déjà dedans
+    with pytest.raises(ValueError):
+        seg.deplacer_vers(g, 3, 9)
+    with pytest.raises(ValueError):
+        seg.deplacer_vers(g, 7, 0)
+
+
+def test_couper_et_reunir():
+    g = [[0, 1, 2], [3]]
+    assert seg.couper_avant(g, 1) == [[0], [1, 2], [3]]
+    assert seg.couper_avant(g, 0) == g and seg.couper_avant(g, 3) == g
+    assert seg.reunir_au_precedent(g, 3) == [[0, 1, 2, 3]]
+    assert seg.reunir_au_precedent(g, 0) == g                      # premier groupe
+    assert seg.reunir_au_precedent(g, 1) == g                      # n'ouvre pas un groupe
+
+
+@pytest.mark.parametrize("operation", [
+    lambda g: seg.deplacer_d_un_cran(g, 2, -1), lambda g: seg.deplacer_d_un_cran(g, 2, 1),
+    lambda g: seg.deplacer_vers(g, 2, 0), lambda g: seg.deplacer_vers(g, 2, None),
+    lambda g: seg.couper_avant(g, 1), lambda g: seg.reunir_au_precedent(g, 2),
+])
+def test_aucun_remaniement_ne_perd_ni_ne_duplique_une_page(operation):
+    for depart in ([[0, 1], [2], [3, 4]], [[2], [0, 1, 3, 4]], [[0, 1, 2, 3, 4]],
+                   [[4, 3], [2, 1, 0]]):
+        resultat = operation(depart)
+        assert sorted(p for g in resultat for p in g) == [0, 1, 2, 3, 4]
+        assert all(resultat)                                       # aucun groupe vide
+
+
+def test_composer_garde_l_ordre_des_pages_du_groupe():
+    """L'ordre choisi par le gestionnaire est celui du bordereau enregistré."""
+    pages = fiches(*LOT_MELANGE)
+    d = seg.composer(pages, [[3, 0, 1], [2], [4]])
+    assert groupes(d) == [[4, 1, 2], [3], [5]]
+    charges = seg.charges_segments(d, lambda index: bytes(index))
+    assert charges[0]["contenu"] == bytes([3, 0, 1])               # pages dans cet ordre
+    assert charges[0]["decoupage"]["pages"] == [4, 1, 2]
+    assert (charges[0]["page_debut"], charges[0]["page_fin"]) == (1, 4)
+    assert charges[0]["libelle_pages"] == "4, 1-2" and charges[0]["consecutif"] is False
+    assert charges[1]["libelle_pages"] == "3" and charges[1]["consecutif"] is True
+    # Une page nommée deux fois, ou étrangère au lot, n'entre qu'une fois / pas.
+    assert groupes(seg.composer(pages, [[0, 0, 9], [1]])) == [[1], [2]]
+    # Un groupe entièrement écarté disparaît sans réunir ses voisins.
+    assert groupes(seg.composer(pages, [[0, 1], [2], [3, 4]], ecartees={2})) == [
+        [1, 2], [4, 5]]
+
+
+def test_groupes_initiaux_reprennent_un_decoupage_remanie():
+    assert seg.groupes_initiaux(5, {0, 2}) == [[0, 1], [2, 3, 4]]
+    # Lot rouvert : l'ordre confirmé la première fois est retrouvé.
+    assert seg.groupes_initiaux(5, {0, 2, 4}, ordre=[0, 1, 3, 2, 4]) == [
+        [0, 1, 3], [2], [4]]
+    # Ordre incomplet ou fantaisiste : aucune page perdue, aucune inventée.
+    assert seg.groupes_initiaux(4, set(), ordre=[2, 2, 9]) == [[2, 0, 1, 3]]
+    # Une coupe reste attachée à sa page, où qu'elle soit dans l'ordre.
+    assert seg.groupes_initiaux(4, {0}, ordre=[2, 0, 1, 3]) == [[2], [0, 1, 3]]
+    assert seg.groupes_initiaux(3, set()) == [[0, 1, 2]]
+
+
+def test_libelle_pages():
+    assert seg.libelle_pages([1, 2, 3, 7]) == "1-3, 7"
+    assert seg.libelle_pages([4, 1, 2]) == "4, 1-2"
+    assert seg.libelle_pages([5]) == "5" and seg.libelle_pages([]) == ""

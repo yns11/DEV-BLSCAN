@@ -706,7 +706,7 @@ auquel il se rapporte, et la solution s'en sert de quatre façons.
 
 | Usage | Ce qui se passe |
 |---|---|
-| **Reconnaître la commande** | Le numéro lu est comparé aux commandes de l'ERP sans tenir compte de la casse ni des séparateurs, sous sa forme courte (`CO-000012`, `035228`, `NPEM-000062`) **ou longue** (`PO-1026035228`, avec ou sans « PO »). Reconnu, il est ramené à l'identifiant de l'ERP. |
+| **Reconnaître la commande** | Le numéro lu est comparé aux commandes de l'ERP sans tenir compte de la casse ni des séparateurs, sous sa forme courte (`CO-000012`, `035228`, `NPEM-000062`) **ou longue** (`PO-1026035228`, avec ou sans « PO »). Reconnu, il est ramené à l'identifiant de l'ERP. Le **suffixe de livraison** que les fournisseurs ajoutent sur leurs bordereaux (`PO-1026035228-1`, `-2`, `-3`…) n'existe pas dans l'ERP : il est ignoré à la recherche, et jamais enregistré. |
 | **Identifier le tiers** | Une commande reconnue désigne son tiers aussi sûrement qu'un code tiers : utile quand l'en-tête du bordereau est illisible. La liste complète des tiers n'est alors plus soumise au modèle. Si le tiers lu et celui de la commande **se contredisent**, le scan part en validation avec l'explication. |
 | **Retrouver le numéro de BL** | Les avis d'expédition de la commande forment la liste la plus courte où chercher un numéro lu à un caractère près. À l'écran de validation, ils sont proposés sous le champ Commande. |
 | **Qualifier le rapprochement** | Côté **achat**, l'ERP n'émet d'avis d'expédition que pour les **commandes ouvertes** (`CO-…`). Un BL rattaché à une commande ponctuelle n'attend aucun avis : il n'apparaît pas dans « BL sans avis d'expédition », et sa colonne « Avis d'expédition » indique « non attendu ». Un BL sans commande reste dans le rapprochement. |
@@ -819,18 +819,33 @@ signalé avant l'enregistrement, pas après.
 **Écran de découpage d'un lot.** Il s'ouvre sur la proposition du pipeline —
 aucun appel au modèle. Chaque page est une vignette, avec ce qui y a été lu
 (« BL 8402002398 · 2/3 », « Lettre de voiture ») et une pastille de couleur
-par bordereau. Deux cases par page :
+par bordereau. Sur chaque page :
 
 - **« Nouveau BL ici »** : la page ouvre un bordereau. La décocher la réunit
   au bordereau précédent ;
+- **◀ ▶** : déplacent la page d'un cran. À l'intérieur de son bordereau, elle
+  échange sa place avec sa voisine ; en bordure, elle passe dans le bordereau
+  voisin ;
+- **« Ranger dans… »** : envoie la page directement à la fin d'un autre
+  bordereau, ou dans un nouveau ;
 - **« Écarter la page »** : elle n'entrera dans aucun BL (page blanche,
   document étranger).
+
+**Un bordereau dont les pages sont séparées dans la pile** (pages 1-2, un
+autre BL, puis la page 3 du premier) : le même numéro apparaît alors dans deux
+groupes. Le bouton **« Réunir les pages de même numéro »** les rassemble en un
+clic ; on peut aussi déplacer les pages à la main. Les vignettes se présentent
+dans leur nouvel ordre, et chaque BL est enregistré avec ses pages **dans cet
+ordre**. Le bordereau obtenu garde la trace de ses pages d'origine
+(« p. 1-2, 4 »). S'il s'agit de deux exemplaires du même bordereau, on écarte
+plutôt les pages en double.
 
 Le tableau « bordereaux obtenus » se recalcule à chaque geste. Les incohérences
 sont signalées — un numéro présent dans deux groupes, deux numéros dans le même
 groupe, un groupe réduit à des annexes — et doivent être **assumées par une
 case à cocher** avant de confirmer : le modèle a pu mal lire, le gestionnaire
-reste juge. « Revenir à la proposition » annule les modifications ; un
+reste juge. « Revenir à la proposition » annule les modifications, y compris
+les déplacements ; un
 panneau repliable affiche les pages en grand, avec zoom et rotation.
 
 À la confirmation, chaque groupe devient un scan à part, analysé au passage

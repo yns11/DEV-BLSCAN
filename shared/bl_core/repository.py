@@ -22,7 +22,8 @@ import psycopg
 from . import database
 from .cache import cache_lecture
 from .config import get_settings
-from .validation import avis_attendu, norme_commande, normalize_bl_number  # noqa: F401
+from .validation import (  # noqa: F401
+    avis_attendu, commande_sans_suffixe, norme_commande, normalize_bl_number)
 
 logger = logging.getLogger("bl.repository")
 
@@ -265,11 +266,30 @@ def chercher_commande(texte: str, sens: str) -> Optional[dict]:
     La comparaison ignore la casse et les séparateurs, et accepte la forme
     courte (« 035228 », « CO-000012 », « NPEM-000062 ») comme la forme longue
     imprimée sur les documents (« PO-1026035228 », avec ou sans « PO »).
+
+    Le **suffixe de livraison** que les fournisseurs ajoutent sur leurs
+    bordereaux (« PO-1026035228-1 », -2, -3…) n'existe pas dans l'ERP : si le
+    numéro complet n'y est pas, il est recherché sans ce suffixe.
+
     Renvoie `{commande, commande_longue, tiers}` : `commande` est
     l'identifiant court de l'ERP, `tiers` le libellé du référentiel (None si
     le tiers de la commande n'y figure pas)."""
+    if not commandes_disponibles():
+        return None
+    essais = [str(texte or "").strip()]
+    sans_suffixe = commande_sans_suffixe(texte, tout_numero=True)
+    if sans_suffixe != essais[0]:
+        essais.append(sans_suffixe)
+    for essai in essais:
+        trouvee = _chercher_commande_exacte(essai, sens)
+        if trouvee:
+            return trouvee
+    return None
+
+
+def _chercher_commande_exacte(texte: str, sens: str) -> Optional[dict]:
     cle = norme_commande(texte)
-    if len(cle) < 4 or not commandes_disponibles():
+    if len(cle) < 4:
         return None
     s = get_settings()
     type_tiers = TIERS_CLIENT if sens == SENS_VENTE else TIERS_FOURNISSEUR
@@ -837,6 +857,13 @@ def creer_segments(parent_id: int, charges: list[dict], utilisateur: str,
         for charge in charges:
             debut, fin = int(charge["page_debut"]), int(charge["page_fin"])
             etendue = f"p. {debut}" if debut == fin else f"p. {debut}-{fin}"
+            cle_pages = f"p{debut}-{fin}"
+            # Pages déplacées par un gestionnaire : le groupe n'est pas une
+            # suite de pages. Son nom et sa clé d'idempotence les énumèrent ;
+            # `page_debut` / `page_fin` en restent la première et la dernière.
+            if charge.get("consecutif") is False and charge.get("libelle_pages"):
+                etendue = f"p. {charge['libelle_pages']}"
+                cle_pages = "p" + str(charge["libelle_pages"]).replace(" ", "")
             ligne = tx.fetch_one(
                 f"INSERT INTO {s.pg_schema}.scans_recus "
                 "(message_id, source, expediteur, destinataire, objet, "
@@ -846,7 +873,7 @@ def creer_segments(parent_id: int, charges: list[dict], utilisateur: str,
                 "        %(c)s, %(taille)s, %(pages)s, %(sens)s, %(recu)s, "
                 "        %(parent)s, %(debut)s, %(fin)s, %(d)s::jsonb) "
                 "ON CONFLICT (message_id) DO NOTHING RETURNING id",
-                {"mid": f"{parent['message_id']}#p{debut}-{fin}",
+                {"mid": f"{parent['message_id']}#{cle_pages}",
                  "src": parent["source"], "exp": parent["expediteur"],
                  "dest": parent["destinataire"], "obj": parent["objet"],
                  "nom": f"{base} [{etendue}]{extension}",
@@ -874,7 +901,7 @@ def segments_du_lot(parent_id: int) -> pd.DataFrame:
     """Les scans fils d'un lot, dans l'ordre des pages (sans leur PDF)."""
     s = get_settings()
     return _run(
-        f"SELECT {_COLONNES_SCAN} FROM {s.pg_schema}.scans_recus "
+        f"SELECT {_COLONNES_SCAN}, decoupage FROM {s.pg_schema}.scans_recus "
         "WHERE id_parent = %(id)s ORDER BY page_debut",
         params={"id": parent_id}, fetch=True)
 
@@ -1384,7 +1411,8 @@ def creer_bl_depuis_scan(id_bl: str, numero_bl: str, nom_fournisseur: str,
     s = get_settings()
     numero_bl = normalize_bl_number(numero_bl)
     avec_commande = commandes_disponibles()
-    commande = (commande or "").strip()[:60] or None
+    # Le suffixe de livraison d'une commande PO (-1, -2…) n'est jamais stocké.
+    commande = commande_sans_suffixe(commande)[:60] or None
     # Rapproché dès la création si un avis d'expédition porte déjà ce numéro
     # (même règle que la synchronisation ERP, qui tient l'indicateur à jour
     # ensuite) : un BL créé grâce à son avis n'attend pas la synchro suivante
@@ -1727,7 +1755,8 @@ def mettre_a_jour_bl(
     a_modifier = {k: v for k, v in champs.items() if k in CHAMPS_MODIFIABLES}
     if "commande" in a_modifier:
         if commandes_disponibles():
-            a_modifier["commande"] = str(a_modifier["commande"] or "").strip()[:60] or None
+            a_modifier["commande"] = commande_sans_suffixe(
+                a_modifier["commande"])[:60] or None
         else:
             del a_modifier["commande"]
     if not a_modifier:

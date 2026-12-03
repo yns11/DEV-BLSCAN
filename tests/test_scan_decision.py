@@ -420,3 +420,30 @@ def test_la_commande_evite_un_second_appel_au_modele(monkeypatch):
     assert len(appels) == 1
     assert infos["numero_bl"] == "8402002398"      # numéro de l'avis de la commande
     assert infos["commande"] == "CO-000012"        # forme de l'ERP
+
+
+def test_le_suffixe_de_livraison_d_une_commande_po_est_ignore():
+    """Sur les bordereaux, la commande PO est souvent suivie de -1, -2, -3… :
+    ce suffixe n'existe pas dans l'ERP."""
+    from bl_core.validation import commande_sans_suffixe as sans
+    assert sans("PO-1026035228-1") == "PO-1026035228"
+    assert sans("po 1026035228 - 12") == "po 1026035228"
+    assert sans("PO1026035228/2") == "PO1026035228"
+    assert sans(" PO-1026035228 ") == "PO-1026035228"          # rien à retirer
+    assert sans("PO-1026035228-123") == "PO-1026035228-123"    # pas un suffixe
+    # Hors PO, une saisie n'est jamais modifiée…
+    for intacte in ("CO-000012", "CO-000012-1", "035228-1", "NPEM-000062", "R01362"):
+        assert sans(intacte) == intacte
+    # … mais la recherche dans l'ERP, elle, retente sans le suffixe.
+    assert sans("035228-1", tout_numero=True) == "035228"
+    assert sans("1026035228-3", tout_numero=True) == "1026035228"
+    assert sans("CO-000012", tout_numero=True) == "CO-000012"
+    assert sans("NPEM-000062", tout_numero=True) == "NPEM-000062"
+    assert sans(None) == "" and sans("") == ""
+
+
+def test_une_commande_po_inconnue_est_gardee_sans_son_suffixe():
+    verdict = _decider(_infos(numero_bl="BL-1", commande="PO-1099999999-2"),
+                       commande_connue=_erp({}))
+    assert verdict.champs["commande"] == "PO-1099999999"
+    assert verdict.champs["commande_erp"] is False

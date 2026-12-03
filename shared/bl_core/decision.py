@@ -41,7 +41,7 @@ from dataclasses import dataclass, field
 from typing import Callable, Optional
 
 from . import extraction
-from .validation import avis_attendu
+from .validation import avis_attendu, commande_sans_suffixe
 
 logger = logging.getLogger("bl.decision")
 
@@ -144,7 +144,9 @@ def decider(infos: dict, sens: str, type_operation: str, tiers_connus: list[str]
         except Exception as exc:
             logger.warning("Recherche de la commande « %s » impossible : %s",
                            commande_lue, exc)
-    commande = connue["commande"] if connue else commande_lue
+    # Inconnue de l'ERP : gardée telle que lue pour le formulaire, sans le
+    # suffixe de livraison des commandes PO (-1, -2…), absent de l'ERP.
+    commande = connue["commande"] if connue else commande_sans_suffixe(commande_lue)
     tiers_commande = (connue or {}).get("tiers")
     if tiers_commande not in tiers_connus:
         tiers_commande = None

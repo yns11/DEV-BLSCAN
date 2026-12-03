@@ -599,3 +599,54 @@ if __name__ == "__main__":
     test_supervision_du_pipeline()
     test_alerte_pipeline_muet()
     print("\nTOUS LES TESTS APP SCAN OK")
+
+
+def test_deplacer_des_pages_pour_reunir_un_bordereau():
+    """Les pages d'un même bordereau sont séparées dans la pile : le
+    gestionnaire les déplace, et chaque BL est créé avec ses pages, dans
+    l'ordre choisi."""
+    import pymupdf
+    creations = []
+    at = _app_lot(creations, scan_ouvert=9)
+
+    def cle(nom, page):
+        return f"dec_{nom}_9_0_{page}"
+
+    # ◀ sur la page 5, première du 3e BL : elle rejoint la fin du 2e.
+    next(b for b in at.button if b.key == cle("avant", 4)).click().run()
+    assert not at.exception, at.exception
+    assert "(3 BL)" in _bouton(at, "Confirmer le découpage").label
+    coupes = {c.key: c.value for c in at.checkbox if "Nouveau BL ici" in c.label}
+    assert coupes[cle("debut", 4)] is False and coupes[cle("debut", 5)] is True
+    assert "pages ont été déplacées" not in " ".join(i.value for i in at.info)
+
+    # « Ranger dans… » : la page 6 part à la fin du 1er BL.
+    next(r for r in at.radio if r.key == cle("vers", 5)).set_value("0")
+    next(b for b in at.button if b.key == cle("ranger", 5)).click().run()
+    assert not at.exception, at.exception
+    assert "(2 BL)" in _bouton(at, "Confirmer le découpage").label
+    assert "pages ont été déplacées" in " ".join(i.value for i in at.info)
+    assert list(at.dataframe[0].value["Pages"]) == ["pages 1-2, 6", "pages 3 à 5"]
+
+    alerte = [c for c in at.checkbox if "malgré les alertes" in c.label]
+    if alerte:
+        alerte[0].check().run()
+    _bouton(at, "Confirmer le découpage").click().run()
+    assert not at.exception, at.exception
+    (_parent, charges, _auteur, trace), = creations
+    assert [c["decoupage"]["pages"] for c in charges] == [[1, 2, 6], [3, 4, 5]]
+    assert [(c["page_debut"], c["page_fin"], c["consecutif"]) for c in charges] == [
+        (1, 6, False), (3, 5, True)]
+    assert [pymupdf.open(stream=c["contenu"], filetype="pdf").page_count
+            for c in charges] == [3, 3]
+    # De quoi rouvrir l'écran sur ce découpage si le lot est repris.
+    assert trace["ordre"] == [0, 1, 5, 2, 3, 4] and trace["debuts"] == [0, 2]
+
+
+def test_revenir_a_la_proposition_annule_les_deplacements():
+    at = _app_lot(scan_ouvert=9)
+    next(b for b in at.button if b.key == "dec_avant_9_0_4").click().run()
+    _bouton(at, "Revenir à la proposition").click().run()
+    assert not at.exception, at.exception
+    assert list(at.dataframe[0].value["Pages"]) == [
+        "pages 1 à 2", "pages 3 à 4", "pages 5 à 6"]

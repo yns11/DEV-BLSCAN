@@ -32,6 +32,34 @@ def norme_commande(texte) -> str:
     return re.sub(r"[^A-Z0-9]", "", str(texte or "").upper())
 
 
+# « PO-1026035228-1 » : numéro de commande suivi d'un suffixe de livraison
+# (-1, -2, -3…) que les fournisseurs ajoutent sur leurs bordereaux. Ce suffixe
+# n'existe pas dans l'ERP.
+_SUFFIXE_PO = re.compile(r"^\s*(PO[\s._/-]*\d[\d\s]{5,}?)\s*[-/._]\s*\d{1,2}\s*$",
+                         re.IGNORECASE)
+# Même suffixe après un numéro sans préfixe (« 1026035228-1 », « 035228-2 »).
+_SUFFIXE_NUMERO = re.compile(r"^\s*(.*\d{6,})\s*[-/]\s*\d{1,2}\s*$")
+
+
+def commande_sans_suffixe(texte, tout_numero: bool = False) -> str:
+    """Numéro de commande débarrassé de son suffixe de livraison.
+
+    « PO-1026035228-1 » -> « PO-1026035228 ». Le suffixe (-1, -2, -3…) est
+    ajouté par les fournisseurs sur leurs bordereaux et n'existe pas dans les
+    commandes de l'ERP : on l'ignore à la détection comme à l'enregistrement.
+
+    Par défaut, seules les commandes « PO… » sont concernées — c'est là que le
+    suffixe est avéré. `tout_numero=True` l'accepte aussi derrière un numéro
+    d'au moins six chiffres sans préfixe : utilisé pour une SECONDE recherche
+    dans l'ERP, jamais pour modifier une saisie inconnue. Un texte sans
+    suffixe est rendu tel quel (espaces de bord retirés)."""
+    brut = str(texte or "").strip()
+    trouve = _SUFFIXE_PO.match(brut)
+    if trouve is None and tout_numero:
+        trouve = _SUFFIXE_NUMERO.match(brut)
+    return trouve.group(1).strip() if trouve else brut
+
+
 def avis_attendu(sens: str, commande) -> bool:
     """Un avis d'expédition est-il attendu pour un BL de cette commande ?
 

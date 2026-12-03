@@ -205,17 +205,44 @@ class Segment:
     tiers: str = ""
     avertissements: list[str] = field(default_factory=list)
 
+    # Un gestionnaire peut déplacer des pages : un groupe n'est donc pas
+    # forcément une suite de pages consécutives, ni dans l'ordre du scan.
     @property
     def page_debut(self) -> int:         # numérotation humaine, à partir de 1
-        return self.pages[0] + 1
+        return min(self.pages) + 1
 
     @property
     def page_fin(self) -> int:
-        return self.pages[-1] + 1
+        return max(self.pages) + 1
+
+    @property
+    def consecutif(self) -> bool:
+        """Pages qui se suivent dans l'ordre du scan (cas général)."""
+        return self.pages == list(range(self.pages[0], self.pages[0] + len(self.pages)))
 
     def etendue(self) -> str:
-        return (f"page {self.page_debut}" if len(self.pages) == 1
-                else f"pages {self.page_debut} à {self.page_fin}")
+        if len(self.pages) == 1:
+            return f"page {self.page_debut}"
+        if self.consecutif:
+            return f"pages {self.page_debut} à {self.page_fin}"
+        return "pages " + libelle_pages([p + 1 for p in self.pages])
+
+
+def libelle_pages(pages: Iterable[int]) -> str:
+    """Liste de numéros de page, suites regroupées : [1, 2, 3, 7] -> « 1-3, 7 ».
+    L'ordre donné est respecté (c'est celui des pages dans le bordereau)."""
+    morceaux: list[str] = []
+    debut = precedent = None
+    for page in [int(p) for p in pages]:
+        if precedent is not None and page == precedent + 1:
+            precedent = page
+            continue
+        if debut is not None:
+            morceaux.append(str(debut) if debut == precedent else f"{debut}-{precedent}")
+        debut = precedent = page
+    if debut is not None:
+        morceaux.append(str(debut) if debut == precedent else f"{debut}-{precedent}")
+    return ", ".join(morceaux)
 
 
 @dataclass
@@ -436,42 +463,69 @@ def _controler(resultat: Decoupage, fiches: list[Fiche], max_pages_bl: int) -> N
 
 def recomposer(fiches: list[Fiche], debuts: Iterable[int],
                ecartees: Iterable[int] = ()) -> Decoupage:
-    """Découpage issu des coupes choisies par un gestionnaire.
+    """Découpage issu des coupes choisies par un gestionnaire, pages dans
+    l'ordre du scan. Voir `composer` pour des groupes quelconques."""
+    return composer(fiches, groupes_initiaux(len(fiches), debuts), ecartees)
 
-    Sert l'écran de découpage : l'humain déplace les coupes, on lui renvoie
-    les groupes obtenus et les alertes. Ici les `incertitudes` sont des
-    **alertes** : le gestionnaire reste l'autorité, il peut confirmer malgré
-    elles (le modèle a pu mal lire un numéro)."""
-    ecartees = set(ecartees)
+
+def groupes_initiaux(nb_pages: int, debuts: Iterable[int],
+                     ordre: Optional[Iterable[int]] = None) -> list[list[int]]:
+    """Groupes de pages à partir de coupes : un groupe commence à chaque page
+    de `debuts`. `ordre` est l'ordre des pages s'il diffère de celui du scan
+    (découpage déjà remanié par un gestionnaire) ; les pages qu'il oublie sont
+    ajoutées à la fin, celles qu'il invente sont ignorées."""
+    suite = [p for p in dict.fromkeys(int(p) for p in (ordre or []))
+             if 0 <= p < nb_pages]
+    suite += [p for p in range(nb_pages) if p not in set(suite)]
     debuts = set(debuts)
+    groupes: list[list[int]] = []
+    for page in suite:
+        if not groupes or page in debuts:
+            groupes.append([])
+        groupes[-1].append(page)
+    return groupes
+
+
+def composer(fiches: list[Fiche], groupes: Iterable[Iterable[int]],
+             ecartees: Iterable[int] = ()) -> Decoupage:
+    """Découpage issu des groupes de pages arrêtés par un gestionnaire.
+
+    Sert l'écran de découpage : l'humain déplace les coupes ET les pages, on
+    lui renvoie les bordereaux obtenus et les alertes. Les pages d'un groupe
+    gardent l'ordre donné, qui n'est pas forcément celui du scan — c'est ce
+    qui permet de réunir un bordereau dont les pages ont été séparées dans la
+    pile. Ici les `incertitudes` sont des **alertes** : le gestionnaire reste
+    l'autorité, il peut confirmer malgré elles (le modèle a pu mal lire un
+    numéro).
+
+    Une page écartée n'entre dans aucun bordereau ; un groupe dont toutes les
+    pages sont écartées disparaît, sans que ses voisins fusionnent."""
+    ecartees = set(ecartees)
+    par_index = {fiche.index: fiche for fiche in fiches}
     resultat = Decoupage(ecartees=sorted(ecartees))
-    courant: Optional[Segment] = None
-    coupe_reportee = False
-    for fiche in fiches:
-        if fiche.index in ecartees:
-            # Écarter la première page d'un bordereau ne doit pas faire
-            # disparaître la coupe : elle se reporte sur la page suivante,
-            # sinon le reste du BL rejoindrait en silence son voisin.
-            coupe_reportee = coupe_reportee or fiche.index in debuts
-            continue
-        if courant is None or fiche.index in debuts or coupe_reportee:
-            courant = Segment()
+    for groupe in groupes:
+        courant = Segment()
+        for index in groupe:
+            fiche = par_index.get(index)
+            if fiche is None or index in ecartees or index in courant.pages:
+                continue
+            courant.pages.append(index)
+            if fiche.type == TYPE_ANNEXE:
+                courant.annexes.append(index)
+            elif fiche.type == TYPE_BL:
+                if fiche.numero and not courant.numero:
+                    courant.numero = fiche.numero
+                elif (fiche.numero
+                      and cle_numero(fiche.numero) != cle_numero(courant.numero)
+                      and not any("numéros de BL différents" in a
+                                  for a in courant.avertissements)):
+                    courant.avertissements.append(
+                        f"Deux numéros de BL différents lus dans ce groupe "
+                        f"(« {courant.numero} » et « {fiche.numero} »).")
+                if fiche.tiers and not courant.tiers:
+                    courant.tiers = fiche.tiers
+        if courant.pages:
             resultat.segments.append(courant)
-            coupe_reportee = False
-        courant.pages.append(fiche.index)
-        if fiche.type == TYPE_ANNEXE:
-            courant.annexes.append(fiche.index)
-        elif fiche.type == TYPE_BL:
-            if fiche.numero and not courant.numero:
-                courant.numero = fiche.numero
-            elif (fiche.numero and cle_numero(fiche.numero) != cle_numero(courant.numero)
-                  and not any("numéros de BL différents" in a
-                              for a in courant.avertissements)):
-                courant.avertissements.append(
-                    f"Deux numéros de BL différents lus dans ce groupe "
-                    f"(« {courant.numero} » et « {fiche.numero} »).")
-            if fiche.tiers and not courant.tiers:
-                courant.tiers = fiche.tiers
 
     vus: dict[str, Segment] = {}
     for segment in resultat.segments:
@@ -493,6 +547,117 @@ def recomposer(fiches: list[Fiche], debuts: Iterable[int],
 
 
 # ---------------------------------------------------------------------------
+# Remaniement des groupes par un gestionnaire
+# ---------------------------------------------------------------------------
+# Toutes ces fonctions sont pures : elles renvoient de NOUVEAUX groupes, sans
+# groupe vide, et ne perdent ni ne dupliquent jamais une page.
+def _copie(groupes: Iterable[Iterable[int]]) -> list[list[int]]:
+    return [list(groupe) for groupe in groupes if list(groupe)]
+
+
+def _position(groupes: list[list[int]], page: int) -> tuple[int, int]:
+    for rang, groupe in enumerate(groupes):
+        if page in groupe:
+            return rang, groupe.index(page)
+    raise ValueError(f"Page {page + 1} absente du découpage.")
+
+
+def couper_avant(groupes, page: int) -> list[list[int]]:
+    """« Nouveau BL ici » : un bordereau commence à cette page."""
+    groupes = _copie(groupes)
+    rang, place = _position(groupes, page)
+    if place == 0:
+        return groupes
+    groupe = groupes[rang]
+    return groupes[:rang] + [groupe[:place], groupe[place:]] + groupes[rang + 1:]
+
+
+def reunir_au_precedent(groupes, page: int) -> list[list[int]]:
+    """Retire la coupe placée devant cette page : son groupe rejoint le
+    précédent. Sans effet si la page n'ouvre pas un groupe, ou si c'est le
+    premier."""
+    groupes = _copie(groupes)
+    rang, place = _position(groupes, page)
+    if place != 0 or rang == 0:
+        return groupes
+    return groupes[:rang - 1] + [groupes[rang - 1] + groupes[rang]] + groupes[rang + 1:]
+
+
+def deplacer_d_un_cran(groupes, page: int, sens: int) -> list[list[int]]:
+    """Déplace une page d'un cran vers le début (`sens` < 0) ou la fin.
+
+    À l'intérieur de son bordereau, elle échange sa place avec sa voisine. En
+    bordure, elle passe dans le bordereau voisin : dernière page du précédent,
+    ou première du suivant. Tout au début ou tout à la fin du lot, elle forme
+    un nouveau bordereau à elle seule."""
+    groupes = _copie(groupes)
+    rang, place = _position(groupes, page)
+    groupe = groupes[rang]
+    if sens < 0:
+        if place > 0:
+            groupe[place - 1], groupe[place] = groupe[place], groupe[place - 1]
+        elif rang > 0:
+            groupes[rang - 1].append(groupe.pop(0))
+        elif len(groupe) > 1:
+            groupes.insert(0, [groupe.pop(0)])
+    else:
+        if place < len(groupe) - 1:
+            groupe[place + 1], groupe[place] = groupe[place], groupe[place + 1]
+        elif rang < len(groupes) - 1:
+            groupes[rang + 1].insert(0, groupe.pop())
+        elif len(groupe) > 1:
+            groupes.append([groupe.pop()])
+    return _copie(groupes)
+
+
+def deplacer_vers(groupes, page: int, rang_cible: Optional[int]) -> list[list[int]]:
+    """Range une page à la fin du bordereau n° `rang_cible` (à partir de 0),
+    ou dans un nouveau bordereau en fin de lot si `rang_cible` est None.
+
+    `rang_cible` désigne un groupe AVANT le déplacement : c'est ce que le
+    gestionnaire voit à l'écran au moment où il choisit."""
+    groupes = [list(groupe) for groupe in groupes]
+    rang, _place = _position(groupes, page)
+    if rang_cible is not None and not 0 <= rang_cible < len(groupes):
+        raise ValueError("Bordereau de destination inconnu.")
+    if rang_cible == rang:
+        return _copie(groupes)
+    groupes[rang].remove(page)
+    if rang_cible is None:
+        groupes.append([page])
+    else:
+        groupes[rang_cible].append(page)
+    return _copie(groupes)
+
+
+def regrouper_par_numero(fiches: list[Fiche], groupes,
+                         ecartees: Iterable[int] = ()) -> list[list[int]]:
+    """Réunit les groupes qui portent le MÊME numéro de BL : les pages du
+    second rejoignent le premier, à sa suite.
+
+    Cas visé : un bordereau dont les pages ont été séparées dans la pile
+    (pages 1-2, puis un autre BL, puis la page 3 du premier). Seuls les
+    groupes dont le numéro est lu sont concernés ; les autres ne bougent pas."""
+    groupes = _copie(groupes)
+    decoupage = composer(fiches, groupes, ecartees)
+    numero_de = {}
+    for segment in decoupage.segments:
+        for page in segment.pages:
+            numero_de[page] = cle_numero(segment.numero)
+    resultat: list[list[int]] = []
+    premier: dict[str, int] = {}
+    for groupe in groupes:
+        cle = next((numero_de[p] for p in groupe if numero_de.get(p)), "")
+        if cle and cle in premier:
+            resultat[premier[cle]].extend(groupe)
+            continue
+        if cle:
+            premier[cle] = len(resultat)
+        resultat.append(list(groupe))
+    return resultat
+
+
+# ---------------------------------------------------------------------------
 # Du découpage aux scans « fils »
 # ---------------------------------------------------------------------------
 def charges_segments(decoupage: Decoupage,
@@ -509,6 +674,9 @@ def charges_segments(decoupage: Decoupage,
         charges.append({
             "page_debut": segment.page_debut,
             "page_fin": segment.page_fin,
+            # Pages du scan d'origine, pour l'affichage : « 1-2, 5 ».
+            "libelle_pages": libelle_pages([p + 1 for p in segment.pages]),
+            "consecutif": segment.consecutif,
             "nb_pages": len(segment.pages),
             "contenu": extraire(list(segment.pages)),
             "decoupage": {
