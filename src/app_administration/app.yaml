@@ -35,9 +35,9 @@ env:
   # pouvoir ouvrir Gestion ▸ Rôles et attribuer les droits.
   - name: BL_BOOTSTRAP_ADMINS
     value: "younes.elhachi1@emotors.com"
-  # Personnes autorisées à lancer la relève et l'analyse depuis l'application
-  # (Suivi des scans), en plus des administrateurs métier. Séparées par des
-  # virgules.
+  # Personnes autorisées à lancer la relève, l'analyse et l'actualisation des
+  # avis depuis l'application, en plus des rôles qui le peuvent déjà (APPROS,
+  # ADV, ADMIN_METIER). Séparées par des virgules.
   - name: BL_PIPELINE_OPERATEURS
     value: "younes.elhachi1@emotors.com"
 

@@ -414,7 +414,7 @@ n'utilise que `urllib` de la bibliothèque standard (pas de `msal`, pas de
 | `BL_ENVIRONMENT` | `local`, `dev`, `rec`, `pre-prod` ou `prod` |
 | `BL_RBAC_MODE` | `strict` |
 | `BL_BOOTSTRAP_ADMINS` | votre e-mail (secours au premier démarrage) |
-| `BL_PIPELINE_OPERATEURS` | e-mails autorisés à lancer le pipeline depuis l'application, en plus des ADMIN_METIER |
+| `BL_PIPELINE_OPERATEURS` | e-mails autorisés à lancer le pipeline depuis l'application, en plus des APPROS, ADV et ADMIN_METIER (utile pour une personne d'un autre rôle) |
 | `BL_PG_SCHEMA` | `bl_scan` |
 | `BL_LLM_ENDPOINT` | nom de l'endpoint, ou vide pour désactiver l'IA |
 | `BL_SCAN_MAX_PAGES` | `25` |
@@ -909,10 +909,12 @@ exécution (quelques minutes). Deux conditions :
 
 Sans ce droit, le bouton l'explique et rien d'autre n'est affecté.
 
-**Lancer le pipeline maintenant.** Les administrateurs métier — et les
-personnes citées dans `BL_PIPELINE_OPERATEURS` — disposent de deux boutons :
-**« 📬 Relever la boîte de scan »** et **« 🤖 Analyser les scans en
-attente »**. Ils exécutent exactement ce que font les jobs planifiés
+**Lancer le pipeline maintenant.** Les approvisionneurs, l'ADV et les
+administrateurs métier — ainsi que les personnes citées dans
+`BL_PIPELINE_OPERATEURS` — disposent de trois boutons :
+**« 📬 Relever la boîte de scan »**, **« 🤖 Analyser les scans en
+attente »** et **« 🔄 Actualiser les avis d'expédition »** (ce dernier aussi
+dans la vue Avis d'expédition). Les deux premiers exécutent exactement ce que font les jobs planifiés
 (`bl_core.pipeline`), avec les mêmes réglages, sans attendre leur prochain
 passage. Un bilan s'affiche à la fin. Le bouton « Analyser maintenant » est
 aussi proposé en tête de « Scans à valider » dès que des scans attendent.
@@ -988,7 +990,7 @@ de BL, donc plus de brouillon en cours de saisie.
 
 | Rôle | Droits |
 |---|---|
-| **APPROS** | Sur l'**achat** : Scans à valider et Bordereaux de livraison en modification ; Avis d'expédition, Rapprochement et Suivi des scans en lecture |
+| **APPROS** | Sur l'**achat** : Scans à valider et Bordereaux de livraison en modification ; Avis d'expédition, Rapprochement et Suivi des scans en lecture ; **lancement du pipeline** (relève, analyse, actualisation des avis) ; bascule **« Mon portefeuille »** (§5.3) |
 | **ADV** | Sur la **vente** : mêmes droits |
 | **FINANCE** | Bordereaux de livraison, Rapprochement et Suivi des scans, achat et vente, en lecture |
 | **ADMIN_METIER** | Toutes les vues, y compris Gestion et paramètres, le dépôt manuel et le **lancement du pipeline** |
@@ -1056,7 +1058,32 @@ Pendant un aperçu des droits, c'est toujours l'administrateur qui est
 enregistré. Les connexions ne sont suivies qu'à partir de l'exécution de
 `V006` ; sans elle, l'application fonctionne normalement.
 
-> **Données personnelles.** Ce journal enregistre l'activité nominative des
+## 5.3 « Mon portefeuille »
+
+Les **approvisionneurs** et l'**ADV** ont, en haut à droite, à gauche de leur
+identité, une bascule **« 💼 Mon portefeuille »**. Elle est **activée par
+défaut** à chaque ouverture de l'application.
+
+- **Activée :** les vues Bordereaux de livraison, Avis d'expédition et
+  Rapprochement ne montrent que les tiers du portefeuille de la personne. Une
+  pastille « Mon portefeuille ✕ » le rappelle parmi les filtres ; la retirer
+  désactive la bascule.
+- **Désactivée :** tout est visible (dans la limite des droits), et le filtre
+  « Gestionnaire » redevient libre.
+
+Le portefeuille d'une personne est celui du ou des **gestionnaires qui portent
+son adresse e-mail de connexion** (Gestion ▸ Gestionnaires), avec les tiers
+qui leur sont attribués (Gestion ▸ Portefeuilles — fournisseurs pour les
+approvisionneurs, clients pour l'ADV). Si aucun gestionnaire ne porte cette
+adresse, la bascule est grisée et l'explique ; rien n'est filtré. Un
+portefeuille vide donne des listes vides.
+
+Les vues de scans (Suivi, Scans à valider) ne sont pas filtrées : un scan à
+valider n'a pas encore de tiers confirmé. L'état de la bascule se conserve
+d'une vue à l'autre ; dans un aperçu des droits (§5.1), c'est le portefeuille
+de la personne simulée qui s'applique.
+
+> **Données personnelles.** Ce journal (§5.2) enregistre l'activité nominative des
 > utilisateurs (qui, quand, combien de temps, quelles vues). Avant de
 > l'activer, vérifiez avec votre DPO ce qu'impose votre organisation :
 > information des salariés, durée de conservation. Aucune purge automatique

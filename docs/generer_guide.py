@@ -318,8 +318,15 @@ histoire = [
                            "donne son BL tout seul dès que l'avis arrive, sauf "
                            "si vous l'avez ouvert entre-temps."),
             ("Avis d'expédition", "Les livraisons et expéditions annoncées, "
-                                  "venues de l'ERP. Les administrateurs "
-                                  "peuvent les actualiser sans attendre."),
+                                  "venues de l'ERP. « Actualiser depuis l'ERP » "
+                                  "les met à jour sans attendre."),
+            ("Mon portefeuille", "Bascule en haut à droite (approvisionneurs, "
+                                 "ADV), activée par défaut : BL, avis et "
+                                 "rapprochement ne montrent que vos tiers. "
+                                 "Désactivez-la pour tout voir."),
+            ("Relever / Analyser", "Dans Suivi des scans : relever la boîte du "
+                                   "copieur et analyser les scans en attente "
+                                   "sans attendre le passage automatique."),
         ], largeur_1=40 * mm),
         Spacer(1, 3 * mm),
         encadre(

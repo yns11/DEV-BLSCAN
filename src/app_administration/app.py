@@ -50,11 +50,12 @@ elif APERCU:
     CTX_RBAC = rbac.contexte_simule(roles=[APERCU["valeur"]])
 else:
     CTX_RBAC = CTX_REEL
-# Lancer la relève ou l'analyse à la demande : administrateurs métier, et
-# opérateurs désignés par BL_PIPELINE_OPERATEURS.
+# Lancer la relève, l'analyse ou l'actualisation des avis à la demande :
+# approvisionneurs, ADV, administrateurs métier, et opérateurs désignés par
+# BL_PIPELINE_OPERATEURS.
 _identite_droits = (APERCU["valeur"] if APERCU and APERCU.get("type") == "personne"
                     else "" if APERCU else utilisateur)
-PEUT_LANCER_PIPELINE = (rbac.ROLE_ADMIN in CTX_RBAC["roles"]
+PEUT_LANCER_PIPELINE = (rbac.peut_lancer_pipeline(CTX_RBAC)
                         or _identite_droits.strip().lower() in SETTINGS.pipeline_operateurs)
 # Champ « Commande » et table des commandes : actifs une fois la migration
 # V005 jouée. D'ici là, l'application fonctionne comme avant.
@@ -483,6 +484,67 @@ def _tri_grille(df: pd.DataFrame, cle: str,
 # =====================================================================
 _appliquer_maj_filtres()
 
+# --- « Mon portefeuille » ----------------------------------------------------
+# Proposé aux approvisionneurs et aux ADV : quand la bascule est activée (elle
+# l'est par défaut), les BL, les avis d'expédition et le rapprochement ne
+# montrent que les tiers du portefeuille de la personne. Son portefeuille est
+# celui du ou des gestionnaires qui portent son adresse e-mail.
+A_UN_PORTEFEUILLE = rbac.suit_un_portefeuille(CTX_RBAC)
+try:
+    MES_CODES = (repository.codes_gestionnaire(_identite_droits)
+                 if A_UN_PORTEFEUILLE and _identite_droits else [])
+except Exception:
+    MES_CODES = []
+# L'état de la bascule est tenu hors du widget : Streamlit oublie la valeur
+# d'un widget dès qu'un rendu s'interrompt avant lui (changement de vue).
+PORTEFEUILLE_ACTIF = bool(A_UN_PORTEFEUILLE and MES_CODES
+                          and st.session_state.setdefault("portefeuille_actif", True))
+
+
+def _basculer_portefeuille() -> None:
+    st.session_state["portefeuille_actif"] = bool(
+        st.session_state.get("mon_portefeuille"))
+
+
+def bascule_portefeuille() -> None:
+    """La bascule « Mon portefeuille » de l'en-tête."""
+    if MES_CODES:
+        aide = ("Activée : les BL, les avis d'expédition et le rapprochement ne "
+                "montrent que les tiers de votre portefeuille ("
+                + ", ".join(MES_CODES) + "). Désactivez-la pour tout voir.")
+    elif APERCU and APERCU.get("type") == "role":
+        aide = ("Aperçu d'un rôle : il n'y a pas de portefeuille à montrer. "
+                "Choisissez une personne pour voir le sien.")
+    else:
+        aide = ("Aucun portefeuille n'est rattaché à cette adresse e-mail : un "
+                "administrateur doit la renseigner sur un gestionnaire "
+                "(Gestion ▸ Gestionnaires), puis lui attribuer des tiers "
+                "(Gestion ▸ Portefeuilles).")
+    st.session_state["mon_portefeuille"] = PORTEFEUILLE_ACTIF
+    st.toggle("💼 Mon portefeuille", key="mon_portefeuille",
+              disabled=not MES_CODES, on_change=_basculer_portefeuille, help=aide)
+
+
+def filtre_gestionnaire(cle: str, aide: str):
+    """Filtre « Gestionnaire » d'une vue. Avec « Mon portefeuille » activé, il
+    est imposé : ce sont les codes de la personne. Sinon, un gestionnaire au
+    choix (ou aucun). Renvoie une liste de codes, un code, ou ""."""
+    if PORTEFEUILLE_ACTIF:
+        st.caption("💼 **Mon portefeuille** est activé (bascule en haut à "
+                   "droite) : seuls vos tiers sont affichés. Désactivez-la "
+                   "pour choisir un autre gestionnaire, ou tout voir.")
+        return list(MES_CODES)
+    return st.pills("Gestionnaire", repository.lister_gestionnaires(),
+                    key=cle, help=aide) or ""
+
+
+def chip_gestionnaire(f_gest, cle: str) -> list:
+    """La pastille du filtre gestionnaire : retirer celle du portefeuille
+    désactive la bascule."""
+    if PORTEFEUILLE_ACTIF:
+        return [("💼 Mon portefeuille", "portefeuille_actif", False)]
+    return [(f"👤 {f_gest}", cle, None)] if f_gest else []
+
 NAV_VISIBLE = [(s, [(i, v) for i, v in vues
                     if rbac.niveau_vue(v, CTX_RBAC) != rbac.AUCUN])
                for s, vues in NAVIGATION]
@@ -616,7 +678,8 @@ PLEIN_ECRAN = vue in VUES_PLEIN_ECRAN
 # l'en-tête tient désormais sur une bande, la place gagnée reste à l'image.
 ui.entete_app("Administration des BL", utilisateur=utilisateur,
               environnement=SETTINGS.environment, roles=CTX_RBAC["roles"],
-              apercu=APERCU["libelle"] if APERCU else "")
+              apercu=APERCU["libelle"] if APERCU else "",
+              bascule=bascule_portefeuille if A_UN_PORTEFEUILLE else None)
 suivre_connexion(vue)
 battement_connexion()
 bandeau_apercu()
@@ -897,9 +960,7 @@ def vue_bl() -> None:
         f_cmd = c3.text_input("Commande contient", key="f_cmd_bl",
                               disabled=not AVEC_COMMANDES).strip()
         sens_affiches = filtre_sens("f_sens_bl", VUE_BL)
-        f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
-                          key="f_gest_bl",
-                          help="BL des fournisseurs de son portefeuille.") or ""
+        f_gest = filtre_gestionnaire("f_gest_bl", "BL des tiers de son portefeuille.")
         f_suppr = st.checkbox("Inclure les BL supprimés", key="f_sup_bl")
     types = [t for sens in sens_affiches for t in TYPES_DU_SENS[sens]]
 
@@ -936,15 +997,14 @@ def vue_bl() -> None:
         chips.append((f"Commande « {f_cmd} »", "f_cmd_bl", ""))
     if st.session_state.get("f_sens_bl"):
         chips.append((SENS_LIBELLES[st.session_state["f_sens_bl"]], "f_sens_bl", None))
-    if f_gest:
-        chips.append((f"👤 {f_gest}", "f_gest_bl", None))
+    chips += chip_gestionnaire(f_gest, "f_gest_bl")
     if f_suppr:
         chips.append(("🗑️ Supprimés inclus", "f_sup_bl", False))
     afficher_chips(chips, "blc", cles_effacer=[c for c in cles_ecran if c != "cols_bl"])
 
     # Pagination et sélection réinitialisées quand les filtres changent.
     signature = (f_numero, f_tiers, str(dmin), str(dmax), tuple(sens_affiches),
-                 f_gest, f_suppr, champ_date, f_cmd)
+                 str(f_gest), f_suppr, champ_date, f_cmd)
     if st.session_state.get("sig_bl") != signature:
         st.session_state["sig_bl"] = signature
         st.session_state[cle_page] = 1
@@ -1199,9 +1259,8 @@ def vue_desadv() -> None:
         f_cmd = c3.text_input("Commande contient", key="f_cmd_dsd",
                               disabled=not AVEC_COMMANDES).strip()
         sens_affiches = filtre_sens("f_sens_dsd", VUE_AVIS)
-        f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
-                          key="f_gest_dsd",
-                          help="Avis des fournisseurs de son portefeuille.") or ""
+        f_gest = filtre_gestionnaire("f_gest_dsd",
+                                     "Avis des tiers de son portefeuille.")
 
     # Fraîcheur des avis et, pour qui en a le droit, actualisation immédiate.
     entete = st.columns([5, 2])
@@ -1239,8 +1298,7 @@ def vue_desadv() -> None:
         chips.append((f"Commande « {f_cmd} »", "f_cmd_dsd", ""))
     if st.session_state.get("f_sens_dsd"):
         chips.append((SENS_LIBELLES[st.session_state["f_sens_dsd"]], "f_sens_dsd", None))
-    if f_gest:
-        chips.append((f"👤 {f_gest}", "f_gest_dsd", None))
+    chips += chip_gestionnaire(f_gest, "f_gest_dsd")
     afficher_chips(chips, "dsdc",
                    cles_effacer=[c for c in cles_ecran if not c.startswith(("tri_", "sens_tri"))])
 
@@ -1315,7 +1373,7 @@ def vue_portefeuilles() -> None:
     with st.expander("🔍 Filtres", expanded=False):
         f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
                           key="pf_gest") or ""
-        f_frs = st.text_input("Fournisseur contient", key="pf_frs").strip()
+        f_frs = st.text_input("Tiers contient", key="pf_frs").strip()
     chips = []
     if f_gest:
         chips.append((f"👤 {f_gest}", "pf_gest", None))
@@ -1332,9 +1390,9 @@ def vue_portefeuilles() -> None:
         config_colonnes={
             "code_gestionnaire": st.column_config.SelectboxColumn(
                 "Gestionnaire", options=repository.lister_gestionnaires(), required=True),
+            # Fournisseurs pour les approvisionneurs, clients pour l'ADV.
             "nom_fournisseur": st.column_config.SelectboxColumn(
-                "Fournisseur", options=repository.lister_tiers(repository.TIERS_FOURNISSEUR),
-                required=True),
+                "Tiers", options=repository.lister_tous_tiers(), required=True),
         })
 
 
@@ -1394,9 +1452,7 @@ def vue_ecarts() -> None:
         dmin, dmax, sel_per = filtre_periode("ec", defaut=())
         f_tiers = st.text_input("Tiers contient", key="f_tiers_ec").strip()
         sens_affiches = filtre_sens("f_sens_ec", VUE_RAPPROCHEMENT)
-        f_gest = st.pills("Gestionnaire", repository.lister_gestionnaires(),
-                          key="f_gest_ec",
-                          help="Fournisseurs de son portefeuille.") or ""
+        f_gest = filtre_gestionnaire("f_gest_ec", "Tiers de son portefeuille.")
 
     rappels = []
     for sens in sens_affiches:
@@ -1416,8 +1472,7 @@ def vue_ecarts() -> None:
         chips.append((f"Tiers « {f_tiers} »", "f_tiers_ec", ""))
     if st.session_state.get("f_sens_ec"):
         chips.append((SENS_LIBELLES[st.session_state["f_sens_ec"]], "f_sens_ec", None))
-    if f_gest:
-        chips.append((f"👤 {f_gest}", "f_gest_ec", None))
+    chips += chip_gestionnaire(f_gest, "f_gest_ec")
     afficher_chips(chips, "ec", cles_effacer=["per_ec", "f_tiers_ec", "f_sens_ec",
                                               "f_gest_ec"])
 
@@ -3020,8 +3075,11 @@ def vue_gestion() -> None:
     elif nom == "Commandes":
         vue_commandes()
     elif nom == "Gestionnaires":
-        st.caption("Les approvisionneurs. Chacun est rattaché à ses "
-                   "fournisseurs dans l'onglet Portefeuilles.")
+        st.caption("Les approvisionneurs et les gestionnaires ADV. Chacun est "
+                   "rattaché à ses tiers dans l'onglet Portefeuilles. "
+                   "**L'e-mail est celui avec lequel la personne se connecte** : "
+                   "c'est lui qui relie sa session à son portefeuille (bascule "
+                   "« Mon portefeuille »).")
         vue_referentiel(
             "gestionnaires", nom,
             config_colonnes={
@@ -3030,12 +3088,15 @@ def vue_gestion() -> None:
                 "nom_affichage": st.column_config.TextColumn(
                     "Nom affiché", help="Ex. « Younes El Hachi »"),
                 "email": st.column_config.TextColumn(
-                    "E-mail", help="Ex. prenom.nom@emotors.com"),
+                    "E-mail", help="Adresse de connexion de la personne, ex. "
+                                   "prenom.nom@emotors.com. Sans elle, pas de "
+                                   "« Mon portefeuille » pour cette personne."),
             })
     elif nom == "Portefeuilles":
-        st.caption("Qui suit quel fournisseur : sert au filtre « Gestionnaire » "
-                   "des vues Bordereaux de livraison, Avis d'expédition et "
-                   "Rapprochement.")
+        st.caption("Qui suit quel tiers — fournisseurs pour les "
+                   "approvisionneurs, clients pour l'ADV. Sert à la bascule "
+                   "« Mon portefeuille » et au filtre « Gestionnaire » des vues "
+                   "Bordereaux de livraison, Avis d'expédition et Rapprochement.")
         vue_portefeuilles()
     elif nom == "Adresses":
         st.caption("Adresses de sites, rattachées aux tiers dans l'onglet "

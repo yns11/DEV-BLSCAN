@@ -237,6 +237,12 @@ def injecter_style() -> None:
             flex-wrap:wrap; gap:1rem; margin-bottom:.6rem;
         }
         .bl-entete h1 { margin:0; }
+        /* En-tête en colonnes (bascule « Mon portefeuille ») : la bascule est
+           poussée contre les pastilles, à leur gauche. */
+        .st-key-bl_entete_colonnes { margin-bottom:.6rem; flex-wrap:wrap; }
+        .st-key-bl_entete_colonnes .bl-entete { margin-bottom:0; flex-wrap:nowrap; }
+        .st-key-bl_entete_colonnes .bl-entete h1 { white-space:nowrap; }
+        .st-key-bl_entete_colonnes [data-testid="stCheckbox"] label { white-space:nowrap; }
         .bl-entete .bl-context-bar { margin:0; padding:.45rem .6rem; }
         .bl-pill {
             display:inline-flex; align-items:center; gap:.3rem;
@@ -313,20 +319,47 @@ def afficher_logo() -> None:
 
 def entete_app(titre: str, icone: str = "🗂️", utilisateur: str | None = None,
                environnement: str = "", roles: list[str] | None = None,
-               apercu: str = "") -> None:
+               apercu: str = "", bascule=None) -> None:
     """Grand titre de l'application, avec le contexte sur la MÊME ligne.
 
     Titre à gauche (avec son soulignement dégradé), pastilles identité /
     environnement / rôles à droite : une seule bande au lieu de deux, sur
     toutes les vues. Sans `utilisateur`, seul le titre est rendu. `apercu`
     signale qu'un administrateur regarde l'application avec les droits de
-    quelqu'un d'autre : les rôles affichés sont alors ceux de l'aperçu."""
+    quelqu'un d'autre : les rôles affichés sont alors ceux de l'aperçu.
+
+    `bascule` : fonction qui dessine un contrôle (une bascule, par exemple)
+    placé entre le titre et les pastilles, à gauche de l'identité."""
     if utilisateur is None:
         st.markdown(f"# {icone} {titre}")
         return
     safe_user = html_lib.escape(utilisateur)
     safe_env = html_lib.escape(environnement.upper())
     role_text = ", ".join(map(html_lib.escape, roles or [])) or "Aucun rôle"
+    if bascule is not None:
+        # Un contrôle Streamlit ne peut pas vivre dans le bloc HTML : la bande
+        # est alors une rangée — le titre prend la place libre, le contrôle
+        # et les pastilles se serrent à droite, dans cet ordre.
+        rangee = st.container(horizontal=True, vertical_alignment="center",
+                              gap="medium", key="bl_entete_colonnes")
+        rangee.markdown(
+            f'<div class="bl-entete"><h1>{html_lib.escape(icone)} '
+            f'{html_lib.escape(titre)}</h1></div>', unsafe_allow_html=True,
+            width="stretch")
+        with rangee:
+            bascule()
+        droite = rangee
+        droite.markdown(
+            '<div class="bl-entete" style="justify-content:flex-end;">'
+            '<div class="bl-context-bar">'
+            f'<span class="bl-pill" title="{safe_user}">👤 {safe_user}</span>'
+            f'<span class="bl-pill">☁️ {safe_env}</span>'
+            + (f'<span class="bl-pill" style="background:#FFF3CD;color:#7A5200;" '
+               f'title="Aperçu des droits">👁️ {html_lib.escape(apercu)}</span>'
+               if apercu else "")
+            + f'<span class="bl-pill">🔐 {role_text}</span>'
+            "</div></div>", unsafe_allow_html=True, width="content")
+        return
     st.markdown(
         '<div class="bl-entete">'
         f'<h1>{html_lib.escape(icone)} {html_lib.escape(titre)}</h1>'

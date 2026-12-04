@@ -59,6 +59,7 @@ def env(monkeypatch):
 
     def nettoyer():
         with psycopg.connect(DSN, autocommit=True) as cx:
+            cx.execute("DELETE FROM bl_scan.portefeuilles WHERE code_gestionnaire LIKE 'TST%'")
             cx.execute("DELETE FROM bl_scan.scans_recus WHERE message_id LIKE 'tstlot:%'")
             # Tables qui référencent un BL (pages, audit…) : d'abord elles.
             dependantes = cx.execute(
@@ -739,3 +740,57 @@ def test_personnes_dont_on_peut_previsualiser_les_droits(env):
             "WHERE acteur = 'admin@tst.essai' ORDER BY id DESC LIMIT 1").fetchone() == (
                 "APERCU", "role:FINANCE", "le rôle FINANCE")
         cx.execute("DELETE FROM bl_scan.audit_evenements WHERE acteur = 'admin@tst.essai'")
+
+
+def test_mon_portefeuille_relie_la_personne_a_ses_tiers(env):
+    """L'adresse de connexion désigne un ou plusieurs gestionnaires, dont le
+    portefeuille filtre les BL, les avis d'expédition et le rapprochement."""
+    psycopg = env
+    from bl_core import repository
+    MIEN, AUTRE = "S-TST001 : FOURNISSEUR ESSAI", "S-TST002 : AUTRE FOURNISSEUR"
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute("INSERT INTO bl_scan.base_tiers (name, type_tiers, source_donnee) "
+                   "VALUES (%s, 'FOURNISSEUR', 'MANUEL')", (AUTRE,))
+        cx.execute(
+            "INSERT INTO bl_scan.gestionnaires (code_gestionnaire, email, nom_affichage, "
+            "actif) VALUES ('TSTG1', ' Paul@TST.essai ', 'Paul', true), "
+            "('TSTG2', 'paul@tst.essai', 'Paul (bis)', true), "
+            "('TSTG3', 'paul@tst.essai', 'Paul (ancien)', false), "
+            "('TSTG4', 'marie@tst.essai', 'Marie', true)")
+        cx.execute("INSERT INTO bl_scan.portefeuilles VALUES ('TSTG2', %s), ('TSTG4', %s)",
+                   (MIEN, AUTRE))
+        cx.execute("INSERT INTO bl_scan.base_desadv (numero_bl, nom_fournisseur, sens, "
+                   "source_donnee) VALUES (%s, %s, 'ACHAT', 'MANUEL')",
+                   (PREFIXE + "Z9", AUTRE))
+    # La personne : ses codes actifs, quelle que soit la casse de l'adresse.
+    assert repository.codes_gestionnaire("PAUL@tst.essai ") == ["TSTG1", "TSTG2"]
+    assert repository.codes_gestionnaire("inconnu@tst.essai") == []
+    assert repository.codes_gestionnaire("") == []
+
+    for numero, tiers in ((PREFIXE + "P1", MIEN), (PREFIXE + "P2", AUTRE)):
+        repository.creer_bl_depuis_scan(
+            id_bl=f"tst-{numero}", numero_bl=numero, nom_fournisseur=tiers,
+            type_operation="RECEPTION", utilisateur="gestionnaire@essai",
+            pages=[b"\xff\xd8page"], origine="SCAN_VALIDE")
+
+    def bl(gestionnaire):
+        df, total = repository.rechercher_bl(numero=PREFIXE, gestionnaire=gestionnaire)
+        assert total == len(df)
+        return sorted(df["numero_bl"])
+
+    mes_codes = repository.codes_gestionnaire("paul@tst.essai")
+    assert bl(mes_codes) == [PREFIXE + "P1"]                 # tous ses codes
+    assert bl("TSTG2") == [PREFIXE + "P1"]                   # un code, comme avant
+    assert bl("TSTG1") == [] and bl(["TSTG1"]) == []         # portefeuille vide
+    assert bl("") == [PREFIXE + "P1", PREFIXE + "P2"]        # pas de filtre
+    assert bl(["TSTG2", "TSTG4"]) == [PREFIXE + "P1", PREFIXE + "P2"]
+    assert repository.stats_bl(numero=PREFIXE, gestionnaire=mes_codes)["total"] == 1
+
+    avis = repository.lire_desadv("ACHAT", PREFIXE, "", mes_codes)
+    assert sorted(avis["numero_bl"]) == [PREFIXE + "A1", PREFIXE + "B2"]
+    assert sorted(repository.lire_desadv("ACHAT", PREFIXE, "", ["TSTG4"])["numero_bl"]) == [
+        PREFIXE + "Z9"]
+    bl_sans, avis_sans = repository.lire_ecarts("ACHAT", "", mes_codes)
+    assert set(bl_sans["nom_fournisseur"]) == {MIEN}
+    assert set(avis_sans["nom_fournisseur"]) == {MIEN}
+    assert list(repository.lire_portefeuilles(mes_codes)["code_gestionnaire"]) == ["TSTG2"]

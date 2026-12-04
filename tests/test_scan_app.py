@@ -292,27 +292,125 @@ def test_enregistrer_un_parametre():
         parametres.appliquer()
 
 
-def test_lancer_le_pipeline_est_reserve():
-    """Relève, analyse et actualisation des avis : réservées à un
-    administrateur métier ou à un opérateur désigné."""
+def test_qui_peut_lancer_le_pipeline():
+    """Relève, analyse et actualisation des avis : approvisionneurs, ADV,
+    administrateurs métier, et opérateurs désignés. Pas la finance."""
     from bl_core import repository
     _stub(repository)
 
     def boutons(roles, operateurs="", vue="Suivi des scans"):
         return [b.label or "" for b in _avec_roles(roles, vue, operateurs).button]
 
-    assert not any("Relever la boîte" in l for l in boutons(["APPROS"]))
-    admin = boutons(["ADMIN_METIER"])
-    for attendu in ("Relever la boîte", "Analyser les scans",
-                    "Actualiser les avis d'expédition"):
-        assert any(attendu in l for l in admin), (attendu, admin)
+    for roles in (["APPROS"], ["ADV"], ["ADMIN_METIER"]):
+        obtenus = boutons(roles)
+        for attendu in ("Relever la boîte", "Analyser les scans",
+                        "Actualiser les avis d'expédition"):
+            assert any(attendu in l for l in obtenus), (roles, attendu, obtenus)
+        # Le même bouton d'actualisation est proposé dans la vue des avis.
+        assert any("Actualiser depuis l'ERP" in l
+                   for l in boutons(roles, vue="Avis d'expédition")), roles
+    assert not any("Relever la boîte" in l or "Analyser les scans" in l
+                   for l in boutons(["FINANCE"]))
+    # Un opérateur désigné le peut, quel que soit son rôle.
     assert any("Analyser les scans" in l
-               for l in boutons(["APPROS"], "appro@emotors.com"))
-    # Le même bouton d'actualisation est proposé dans la vue des avis.
-    assert any("Actualiser depuis l'ERP" in l
-               for l in boutons(["ADMIN_METIER"], vue="Avis d'expédition"))
-    assert not any("Actualiser depuis l'ERP" in l
-                   for l in boutons(["APPROS"], vue="Avis d'expédition"))
+               for l in boutons(["FINANCE"], "appro@emotors.com"))
+
+
+def test_regle_de_lancement_du_pipeline_et_du_portefeuille():
+    from bl_core import rbac
+    ctx = lambda *roles: {"actif": True, "roles": list(roles)}   # noqa: E731
+    assert rbac.peut_lancer_pipeline(ctx("APPROS"))
+    assert rbac.peut_lancer_pipeline(ctx("ADV"))
+    assert rbac.peut_lancer_pipeline(ctx("ADMIN_METIER"))
+    assert not rbac.peut_lancer_pipeline(ctx("FINANCE", "LOG"))
+    assert not rbac.peut_lancer_pipeline(ctx())
+    assert rbac.suit_un_portefeuille(ctx("APPROS")) and rbac.suit_un_portefeuille(ctx("ADV"))
+    assert not rbac.suit_un_portefeuille(ctx("ADMIN_METIER", "FINANCE"))
+
+
+def _app_portefeuille(roles, codes, vue="Bordereaux de livraison", **etat):
+    """Ouvre une vue en RBAC strict ; renvoie (application, appels de recherche)."""
+    from bl_core import repository
+    from bl_core.config import get_settings
+    _stub(repository)
+    appels = []
+    vide = repository.rechercher_bl()[0]
+    repository.rechercher_bl = lambda **k: (appels.append(("bl", k.get("gestionnaire")))
+                                            or (vide, 0))
+    repository.lire_desadv = lambda *a, **k: (
+        appels.append(("avis", a[3] if len(a) > 3 else k.get("gestionnaire")))
+        or pd.DataFrame(columns=["numero_bl", "nom_fournisseur", "commande",
+                                 "issuedatetime", "integrationdate"]))
+    repository.lire_ecarts = lambda *a, **k: (
+        appels.append(("ecarts", a[2] if len(a) > 2 else k.get("gestionnaire")))
+        or (pd.DataFrame(), pd.DataFrame()))
+    repository.codes_gestionnaire = lambda email: list(codes) if email else []
+    repository.roles_utilisateur = lambda u: roles
+    os.environ["BL_RBAC_MODE"] = "strict"
+    get_settings.cache_clear()
+    try:
+        at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
+                               default_timeout=30)
+        at.session_state["nav_vue"] = vue
+        for cle, valeur in etat.items():
+            at.session_state[cle] = valeur
+        at.run()
+        assert not at.exception, at.exception
+        return at, appels
+    finally:
+        os.environ["BL_RBAC_MODE"] = "disabled"
+        get_settings.cache_clear()
+
+
+def _bascule(at):
+    return [x for x in at.toggle if x.key == "mon_portefeuille"]
+
+
+def test_mon_portefeuille_est_active_par_defaut_et_filtre_les_vues():
+    for vue, nature in (("Bordereaux de livraison", "bl"),
+                        ("Avis d'expédition", "avis"),
+                        ("Rapprochement BL / avis", "ecarts")):
+        at, appels = _app_portefeuille(["APPROS"], ["CMA", "CMB"], vue)
+        bascule, = _bascule(at)
+        assert bascule.value is True and not bascule.disabled, vue
+        # Le filtre porte sur TOUS les codes de la personne.
+        assert appels and all(a == (nature, ["CMA", "CMB"]) for a in appels), (vue, appels)
+        # Le filtre « Gestionnaire » libre n'est plus proposé ; une pastille
+        # rappelle le filtre en vigueur.
+        assert not [x for x in at.button_group if (x.key or "").startswith("f_gest")]
+        assert any("Mon portefeuille" in (b.label or "") and "✕" in b.label
+                   for b in at.button), vue
+
+
+def test_mon_portefeuille_desactive_montre_tout():
+    at, appels = _app_portefeuille(["ADV"], ["HBE"], portefeuille_actif=False)
+    bascule, = _bascule(at)
+    assert bascule.value is False and not bascule.disabled
+    assert appels and all(a == ("bl", "") for a in appels)
+    assert [x for x in at.button_group if x.key == "f_gest_bl"]      # filtre libre de retour
+    assert not any("Mon portefeuille" in (b.label or "") and "✕" in b.label
+                   for b in at.button)
+
+
+def test_mon_portefeuille_sans_gestionnaire_rattache():
+    """L'adresse de la personne n'est portée par aucun gestionnaire : la
+    bascule est grisée, et rien n'est filtré."""
+    at, appels = _app_portefeuille(["APPROS"], [])
+    bascule, = _bascule(at)
+    assert bascule.disabled and bascule.value is False
+    assert "Gestion ▸ Gestionnaires" in (bascule.help or "")
+    assert appels and all(a == ("bl", "") for a in appels)
+
+
+def test_mon_portefeuille_n_est_pas_propose_aux_autres_roles():
+    for roles in (["FINANCE"], ["ADMIN_METIER"]):
+        at, appels = _app_portefeuille(roles, ["CMA"])
+        assert not _bascule(at), roles
+        assert appels and all(a == ("bl", "") for a in appels)
+    # Un administrateur qui est aussi approvisionneur l'a.
+    at, appels = _app_portefeuille(["ADMIN_METIER", "APPROS"], ["CMA"])
+    assert _bascule(at)[0].value is True
+    assert all(a == ("bl", ["CMA"]) for a in appels)
 
 
 def test_file_des_scans_a_valider():

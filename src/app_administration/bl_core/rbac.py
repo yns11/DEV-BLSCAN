@@ -70,6 +70,25 @@ VUES_ADMINISTRATION = {
 }
 
 
+# Lancer à la demande la relève de la boîte, l'analyse des scans en attente et
+# l'actualisation des avis d'expédition : ceux qui traitent les scans au
+# quotidien, et les administrateurs.
+ROLES_PIPELINE = (ROLE_APPROS, ROLE_ADV, ROLE_ADMIN)
+# Rôles qui suivent un portefeuille de tiers (bascule « Mon portefeuille »).
+ROLES_PORTEFEUILLE = (ROLE_APPROS, ROLE_ADV)
+
+
+def peut_lancer_pipeline(ctx: dict) -> bool:
+    """La personne peut-elle lancer la relève, l'analyse et l'actualisation
+    des avis depuis l'application ?"""
+    return not ctx["actif"] or any(r in ROLES_PIPELINE for r in ctx["roles"])
+
+
+def suit_un_portefeuille(ctx: dict) -> bool:
+    """La bascule « Mon portefeuille » est-elle proposée à cette personne ?"""
+    return any(r in ROLES_PORTEFEUILLE for r in ctx["roles"])
+
+
 def contexte_rbac(utilisateur: str) -> dict:
     """Retourne le contexte d'autorisation sans jamais ouvrir les droits sur
     une erreur technique."""

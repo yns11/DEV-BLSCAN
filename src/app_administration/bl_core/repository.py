@@ -146,6 +146,29 @@ def lister_gestionnaires() -> list[str]:
     return df["code_gestionnaire"].tolist() if df is not None else []
 
 
+def codes_gestionnaire(email: str) -> list[str]:
+    """Codes gestionnaire rattachés à une adresse e-mail (celle de la
+    connexion) : c'est ce qui relie une personne à son portefeuille. Liste
+    vide si l'adresse ne correspond à aucun gestionnaire actif."""
+    email = (email or "").strip().lower()
+    if not email:
+        return []
+    s = get_settings()
+    df = _run(
+        f"SELECT code_gestionnaire FROM {s.pg_schema}.gestionnaires "
+        "WHERE actif = true AND lower(btrim(email)) = %(e)s ORDER BY code_gestionnaire",
+        params={"e": email}, fetch=True)
+    return df["code_gestionnaire"].tolist() if df is not None else []
+
+
+def _codes(gestionnaire) -> list[str]:
+    """Filtre « gestionnaire » : un code, ou plusieurs (le portefeuille d'une
+    personne peut porter sur plusieurs codes)."""
+    if isinstance(gestionnaire, str):
+        return [gestionnaire]
+    return [str(code) for code in gestionnaire]
+
+
 def _desadv_depuis(sens: str, alias: str = "") -> tuple[str, dict]:
     """Fragment SQL limitant les avis d'expédition à ceux intégrés à partir de
     la date de début de rapprochement du sens (Gestion ▸ Paramètres).
@@ -858,8 +881,8 @@ def lire_desadv(sens: str, numero: str = "", fournisseur: str = "",
     if gestionnaire:
         conditions.append(
             f"nom_fournisseur IN (SELECT nom_fournisseur FROM {s.pg_schema}.portefeuilles "
-            "WHERE code_gestionnaire = %(gest)s)")
-        params["gest"] = gestionnaire
+            "WHERE code_gestionnaire = ANY(%(gest)s))")
+        params["gest"] = _codes(gestionnaire)
     if date_min:
         conditions.append("integrationdate >= %(dmin)s")
         params["dmin"] = date_min
@@ -904,8 +927,8 @@ def lire_portefeuilles(gestionnaire: str = "", fournisseur: str = "") -> pd.Data
     conditions = ["1=1"]
     params: dict = {}
     if gestionnaire:
-        conditions.append("code_gestionnaire = %(gest)s")
-        params["gest"] = gestionnaire
+        conditions.append("code_gestionnaire = ANY(%(gest)s)")
+        params["gest"] = _codes(gestionnaire)
     if fournisseur:
         conditions.append("lower(nom_fournisseur) LIKE %(frs)s")
         params["frs"] = f"%{fournisseur.lower()}%"
@@ -1785,8 +1808,8 @@ def _conditions_bl(numero, fournisseur, types, date_min, date_max,
     if gestionnaire:
         conditions.append(
             f"{p}nom_fournisseur IN (SELECT nom_fournisseur FROM {s.pg_schema}.portefeuilles "
-            "WHERE code_gestionnaire = %(gest)s)")
-        params["gest"] = gestionnaire
+            "WHERE code_gestionnaire = ANY(%(gest)s))")
+        params["gest"] = _codes(gestionnaire)
     if numero:
         conditions.append(f"lower({p}numero_bl) LIKE %(num)s")
         params["num"] = f"%{numero.lower()}%"
@@ -2114,10 +2137,10 @@ def lire_ecarts(sens: str, fournisseur: str = "", gestionnaire: str = "",
         params["frs"] = f"%{fournisseur.lower()}%"
     if gestionnaire:
         sous_req = (f"IN (SELECT nom_fournisseur FROM {s.pg_schema}.portefeuilles "
-                    "WHERE code_gestionnaire = %(gest)s)")
+                    "WHERE code_gestionnaire = ANY(%(gest)s))")
         conds_bl.append(f"b.nom_fournisseur {sous_req}")
         conds_dsd.append(f"d.nom_fournisseur {sous_req}")
-        params["gest"] = gestionnaire
+        params["gest"] = _codes(gestionnaire)
     if date_min:
         conds_bl.append("b.date_reception >= %(dmin)s")
         conds_dsd.append("d.integrationdate >= %(dmin)s")

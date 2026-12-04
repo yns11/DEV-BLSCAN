@@ -49,7 +49,7 @@ Copieur ──mail──▶ Boîte M365 ──Graph──▶ ingestion_scans ─
   `V004` (retrait du PLA), `V005` (commandes de l'ERP, champ Commande des
   BL, rattrapage) et `V006` (journal des connexions) ; `sql/simulation` :
   purge du jeu de test.
-- `tests` : 206 tests, dont plusieurs de bout en bout sur une vraie base
+- `tests` : 212 tests, dont plusieurs de bout en bout sur une vraie base
   PostgreSQL et, pour la synchronisation ERP, sur un vrai moteur Spark
   (`tests/README.md`) ; `docs` : guide rapide utilisateur (PDF).
 
