@@ -99,6 +99,34 @@ def contexte_rbac(utilisateur: str) -> dict:
         }
 
 
+def contexte_simule(roles: list[str] | None = None,
+                    utilisateur: str | None = None) -> dict:
+    """Contexte d'autorisation d'UNE AUTRE personne, ou d'un rôle : sert à
+    l'aperçu « Voir en tant que » des administrateurs métier.
+
+    Avec `utilisateur`, ses rôles sont lus comme à sa connexion (table des
+    rôles, comptes de bootstrap) ; sinon ce sont les `roles` donnés. Le
+    contexte est toujours actif — même si le contrôle des droits est désactivé
+    dans cet environnement, c'est bien la matrice qui doit s'appliquer.
+
+    Ne donne jamais plus de droits que ceux de la personne simulée : en cas
+    d'erreur de lecture, aucun rôle. C'est à l'appelant de n'ouvrir l'aperçu
+    qu'à un administrateur, qui a déjà tous les droits."""
+    indisponible = False
+    if utilisateur is not None:
+        normalized = (utilisateur or "").strip().lower()
+        if normalized in get_settings().bootstrap_admins:
+            roles = [ROLE_ADMIN]
+        else:
+            try:
+                roles = repository.roles_utilisateur(normalized)
+            except Exception:
+                logger.exception("Rôles illisibles pour l'aperçu de %s", normalized)
+                roles, indisponible = [], True
+    return {"actif": True, "simule": True, "indisponible": indisponible,
+            "roles": [role for role in ROLES if role in set(roles or [])]}
+
+
 def niveau_sens(vue: str, sens: str, ctx: dict) -> str:
     """Niveau d'accès de l'utilisateur sur une vue, pour un sens donné."""
     if not ctx["actif"]:

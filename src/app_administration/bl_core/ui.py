@@ -312,12 +312,15 @@ def afficher_logo() -> None:
 
 
 def entete_app(titre: str, icone: str = "🗂️", utilisateur: str | None = None,
-               environnement: str = "", roles: list[str] | None = None) -> None:
+               environnement: str = "", roles: list[str] | None = None,
+               apercu: str = "") -> None:
     """Grand titre de l'application, avec le contexte sur la MÊME ligne.
 
     Titre à gauche (avec son soulignement dégradé), pastilles identité /
     environnement / rôles à droite : une seule bande au lieu de deux, sur
-    toutes les vues. Sans `utilisateur`, seul le titre est rendu."""
+    toutes les vues. Sans `utilisateur`, seul le titre est rendu. `apercu`
+    signale qu'un administrateur regarde l'application avec les droits de
+    quelqu'un d'autre : les rôles affichés sont alors ceux de l'aperçu."""
     if utilisateur is None:
         st.markdown(f"# {icone} {titre}")
         return
@@ -330,7 +333,10 @@ def entete_app(titre: str, icone: str = "🗂️", utilisateur: str | None = Non
         '<div class="bl-context-bar">'
         f'<span class="bl-pill" title="{safe_user}">👤 {safe_user}</span>'
         f'<span class="bl-pill">☁️ {safe_env}</span>'
-        f'<span class="bl-pill">🔐 {role_text}</span>'
+        + (f'<span class="bl-pill" style="background:#FFF3CD;color:#7A5200;" '
+           f'title="Aperçu des droits">👁️ {html_lib.escape(apercu)}</span>'
+           if apercu else "")
+        + f'<span class="bl-pill">🔐 {role_text}</span>'
         "</div></div>",
         unsafe_allow_html=True,
     )

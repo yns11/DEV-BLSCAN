@@ -106,6 +106,7 @@ sql/migrations/V002__scans_multi_bl.sql
 sql/migrations/V003__parametres.sql
 sql/migrations/V004__retrait_pla.sql
 sql/migrations/V005__commandes.sql
+sql/migrations/V006__connexions.sql
 ```
 
 `V001` est la baseline consolidée du schéma. `V002` ajoute à la file de scans
@@ -115,8 +116,9 @@ les mêmes droits que la file de scans. `V004` **supprime la table `pla`**
 (protocole logistique, retiré de la solution) — c'est la seule migration
 destructive. `V005` crée la table des **commandes** de l'ERP, ajoute la
 colonne **`commande`** aux BL et aux avis d'expédition, et l'origine
-`SCAN_RATTRAPE` (§3.7 et §3.8). Toutes sont **idempotentes** :
-ré-exécutables sans risque.
+`SCAN_RATTRAPE` (§3.7 et §3.8). `V006` crée le journal des **connexions** à
+l'application (§5.2). Toutes sont **idempotentes** : ré-exécutables sans
+risque.
 
 > **Installation déjà en service :** exécuter seulement les migrations qui
 > manquent, **avant** de déployer le nouveau code. Sans `V002`, le job
@@ -936,8 +938,9 @@ qu'un scan.
 ## 4.4 Gestion et paramètres
 
 Une seule vue, à onglets : Fournisseurs, Clients, **Commandes**,
-Gestionnaires, Portefeuilles, Adresses, Sites logistiques, Rôles, Qualité IA
-et **Paramètres**. Réservée aux administrateurs métier.
+Gestionnaires, Portefeuilles, Adresses, Sites logistiques, Rôles,
+**Connexions** (§5.2), Qualité IA et **Paramètres**. Réservée aux
+administrateurs métier.
 
 L'onglet **Commandes** liste, en lecture seule, les commandes d'achat et de
 vente lues dans l'ERP (forme courte, forme longue, tiers, et si des avis
@@ -1001,6 +1004,63 @@ de BL, donc plus de brouillon en cours de saisie.
   existantes, mais n'ouvre aucune vue.
 - Les décisions d'autorisation ne sont **jamais mises en cache** : un rôle
   modifié dans Gestion ▸ Rôles s'applique dès la requête suivante.
+
+## 5.1 Aperçu des droits (« Voir l'application en tant que »)
+
+Réservé aux **administrateurs métier**. En bas du menu latéral, un sélecteur
+permet de regarder l'application avec les droits :
+
+- d'un **rôle** (APPROS, ADV, FINANCE…) ;
+- d'une **personne** : toute personne qui a un rôle, et tout gestionnaire dont
+  l'adresse e-mail est renseignée (c'est l'e-mail qui identifie quelqu'un à
+  la connexion). Ses rôles sont lus comme à sa propre connexion.
+
+Les vues du menu, les sens visibles (achat / vente) et les actions proposées
+sont alors exactement ceux de ces droits. Une personne sans rôle n'a aucune
+vue : l'aperçu le dit. Un bandeau rappelle en permanence l'aperçu en cours et
+porte le bouton **« Quitter l'aperçu »** ; l'aperçu se conserve d'une vue à
+l'autre.
+
+À savoir :
+
+- L'administrateur **reste connecté sous sa propre identité**. Une action
+  faite pendant l'aperçu — créer un BL, modifier une fiche — est **réellement
+  exécutée et tracée à son nom**, jamais au nom de la personne simulée.
+- L'aperçu ne peut que **restreindre** : un administrateur a déjà tous les
+  droits. Un non-administrateur n'y a pas accès.
+- Chaque ouverture d'aperçu est inscrite au journal `audit_evenements`
+  (catégorie `RBAC`, action `APERCU`).
+- Ce qui est propre à une personne et ne relève pas des droits — ses filtres
+  enregistrés, ses écrans — n'est pas simulé ; l'aperçu ne modifie pas ceux
+  de l'administrateur.
+
+## 5.2 Connexions
+
+**Gestion ▸ Connexions** (administrateurs métier, migration `V006`) :
+
+| Bloc | Contenu |
+|---|---|
+| **En ce moment** | Les personnes dont l'application est ouverte : rôles, vue en cours, depuis quand, active ou inactive depuis combien de temps. |
+| **Statistiques** | Sur la période choisie : personnes différentes, sessions, temps passé, durée moyenne ; graphique par jour ; tableau par personne (sessions, jours, temps, actions, première et dernière connexion) ; tableau par vue. |
+| **Historique** | Toutes les sessions de la période, exportables en CSV. |
+
+Une **session** est une ouverture de l'application dans un navigateur
+(recharger la page en ouvre une nouvelle). Elle est tenue à jour à chaque
+action, et par un signal envoyé toutes les deux minutes tant que
+l'application reste ouverte. Ce signal **s'arrête après 30 minutes sans
+action** : un écran oublié n'est plus compté comme connecté, et ne tient pas
+la base éveillée. La durée d'une session va de son ouverture à son dernier
+signe de vie.
+
+Pendant un aperçu des droits, c'est toujours l'administrateur qui est
+enregistré. Les connexions ne sont suivies qu'à partir de l'exécution de
+`V006` ; sans elle, l'application fonctionne normalement.
+
+> **Données personnelles.** Ce journal enregistre l'activité nominative des
+> utilisateurs (qui, quand, combien de temps, quelles vues). Avant de
+> l'activer, vérifiez avec votre DPO ce qu'impose votre organisation :
+> information des salariés, durée de conservation. Aucune purge automatique
+> n'est en place.
 
 ---
 
@@ -1085,7 +1145,8 @@ shared/bl_core/          code partagé (source de vérité)
   composants/visionneuse/  visionneuse de pages (composant Streamlit, HTML seul)
 src/app_administration/  app + copie de bl_core + app.yaml + requirements.txt
 sql/migrations/          V001 (baseline), V002 (lots multi-BL), V003 (réglages),
-                         V004 (retrait du PLA), V005 (commandes, rattrapage)
+                         V004 (retrait du PLA), V005 (commandes, rattrapage),
+                         V006 (connexions)
 sql/simulation/          suppression du jeu de données de simulation
 jobs/                    ingestion, traitement, sync ERP, maintenance,
                          simulation + README + parametres_locaux.exemple.json

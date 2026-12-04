@@ -45,7 +45,7 @@ nommé `bl_core` : les lancer dans la **même** session pytest ferait gagner un
 
 Les doublures ne prouvent rien sur le SQL. `test_scan_lots_base.py` joue le vrai
 `repository` contre PostgreSQL, sur une base **jetable** dont le nom contient
-« test », migrations V001 à V005 exécutées :
+« test », migrations V001 à V006 exécutées :
 
 ```bash
 createdb bltest
@@ -54,6 +54,7 @@ psql -d bltest -f sql/migrations/V002__scans_multi_bl.sql
 psql -d bltest -f sql/migrations/V003__parametres.sql
 psql -d bltest -f sql/migrations/V004__retrait_pla.sql
 psql -d bltest -f sql/migrations/V005__commandes.sql
+psql -d bltest -f sql/migrations/V006__connexions.sql
 BL_TEST_DSN="host=127.0.0.1 dbname=bltest user=postgres" python -m pytest tests -q
 ```
 

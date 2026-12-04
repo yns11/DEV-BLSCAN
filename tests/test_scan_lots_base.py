@@ -5,7 +5,7 @@ sur le SQL (contraintes, clés d'idempotence, verrous, transaction). Celui-ci
 joue la migration réelle et le vrai `repository`. Seul le modèle est simulé.
 
 Ignoré par défaut. Pour le lancer, sur une base JETABLE dont le nom contient
-« test », migrations V001 à V005 jouées :
+« test », migrations V001 à V006 jouées :
 
     BL_TEST_DSN="host=127.0.0.1 port=5432 dbname=bltest user=postgres" \\
         python -m pytest tests/test_scan_lots_base.py
@@ -78,6 +78,10 @@ def env(monkeypatch):
                        (PREFIXE + "%",))
             cx.execute("DELETE FROM bl_scan.base_tiers WHERE name LIKE 'S-TST%'")
             cx.execute("DELETE FROM bl_scan.commandes WHERE commande LIKE '%TST%'")
+            cx.execute("DELETE FROM bl_scan.connexions WHERE session_id LIKE 'tst-%'")
+            cx.execute("DELETE FROM bl_scan.roles_utilisateurs "
+                       "WHERE utilisateur LIKE '%@tst.essai'")
+            cx.execute("DELETE FROM bl_scan.gestionnaires WHERE code_gestionnaire LIKE 'TST%'")
             # L'audit n'a pas de clé étrangère : il survivrait d'un passage à l'autre.
             cx.execute("DELETE FROM bl_scan.audit_bl WHERE id_bl LIKE 'tst-TSTLOT-%'")
 
@@ -611,3 +615,127 @@ def test_un_bordereau_aux_pages_separees_est_reuni_par_un_gestionnaire(env):
     relu = repository.telecharger_scan(parent)["decoupage"]
     assert segmentation.groupes_initiaux(4, set(relu["debuts"]) | {0}, relu["ordre"]) == [
         [0, 1, 3], [2]]
+
+
+def test_connexions_en_cours_statistiques_et_historique(env):
+    """Le journal des connexions sur une vraie base : sessions, battements,
+    personnes connectées, statistiques par personne, par jour et par vue."""
+    psycopg = env
+    from bl_core import repository
+    assert repository.connexions_disponibles()
+
+    PAUL, MARIE = "paul@tst.essai", "marie@tst.essai"
+    # Paul : trois actions sur deux vues, puis un battement d'onglet ouvert.
+    repository.signaler_connexion("tst-paul-1", " Paul@TST.essai ", ["APPROS"],
+                                  "Scans à valider")
+    repository.signaler_connexion("tst-paul-1", PAUL, ["APPROS"], "Scans à valider")
+    repository.signaler_connexion("tst-paul-1", PAUL, ["APPROS"], "Bordereaux de livraison")
+    repository.signaler_connexion("tst-paul-1", PAUL, [], action=False)
+    # Un battement pour une session inconnue ne crée rien.
+    repository.signaler_connexion("tst-fantome", PAUL, [], action=False)
+    repository.signaler_connexion("tst-marie-1", MARIE, ["FINANCE", "ADV"],
+                                  "Bordereaux de livraison")
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        assert cx.execute("SELECT count(*) FROM bl_scan.connexions "
+                          "WHERE session_id = 'tst-fantome'").fetchone() == (0,)
+        assert cx.execute(
+            "SELECT utilisateur, roles, nb_actions, derniere_vue, vues, "
+            "       dernier_signe >= derniere_action "
+            "FROM bl_scan.connexions WHERE session_id = 'tst-paul-1'").fetchone() == (
+                PAUL, "APPROS", 3, "Bordereaux de livraison",
+                {"Scans à valider": 2, "Bordereaux de livraison": 1}, True)
+        # Deux sessions passées : Paul il y a trois jours (50 min), et une
+        # session de Marie restée ouverte sans signe de vie depuis une heure.
+        cx.execute(
+            "INSERT INTO bl_scan.connexions (session_id, utilisateur, roles, debut, "
+            "derniere_action, dernier_signe, nb_actions, derniere_vue, vues) VALUES "
+            "('tst-paul-0', %s, 'APPROS', now() - interval '3 days', "
+            " now() - interval '3 days' + interval '40 min', "
+            " now() - interval '3 days' + interval '50 min', 20, 'Scans à valider', "
+            " '{\"Scans à valider\": 20}'), "
+            "('tst-marie-0', %s, 'FINANCE', now() - interval '2 hours', "
+            " now() - interval '90 min', now() - interval '1 hour', 4, "
+            " 'Rapprochement BL / avis', '{\"Rapprochement BL / avis\": 4}')",
+            (PAUL, MARIE))
+
+    # --- En ce moment : les sessions qui ont donné signe de vie récemment.
+    presents = repository.connexions_en_cours(minutes=5)
+    presents = presents[presents["utilisateur"].str.endswith("@tst.essai")]
+    assert sorted(presents["utilisateur"]) == [MARIE, PAUL]
+    paul = presents.set_index("utilisateur").loc[PAUL]
+    assert (paul["nb_actions"], paul["derniere_vue"]) == (3, "Bordereaux de livraison")
+    assert 0 <= paul["inactif_s"] < 60 and 0 <= paul["duree_s"] < 60
+
+    # --- Statistiques par personne.
+    stats = repository.stats_connexions(utilisateur="@tst.essai").set_index("utilisateur")
+    assert (stats.loc[PAUL, "sessions"], stats.loc[PAUL, "jours"],
+            stats.loc[PAUL, "actions"]) == (2, 2, 23)
+    assert 50 * 60 <= stats.loc[PAUL, "duree_s"] < 51 * 60
+    assert (stats.loc[MARIE, "sessions"], stats.loc[MARIE, "actions"]) == (2, 5)
+    assert 60 * 60 <= stats.loc[MARIE, "duree_s"] < 61 * 60
+    # Filtres : la personne, et la période (sessions COMMENCÉES dans la période).
+    assert list(repository.stats_connexions(utilisateur="paul@tst")["utilisateur"]) == [PAUL]
+    ajd = repository.maintenant_local().date()
+    recentes = repository.stats_connexions(ajd - datetime.timedelta(days=1), ajd,
+                                           "@tst.essai").set_index("utilisateur")
+    assert recentes.loc[PAUL, "sessions"] == 1
+    assert repository.stats_connexions(ajd + datetime.timedelta(days=1), None,
+                                       "@tst.essai").empty
+
+    # --- Par jour, par vue, historique.
+    jours = repository.connexions_par_jour(utilisateur="@tst.essai")
+    assert int(jours["sessions"].sum()) == 4 and int(jours["personnes"].max()) == 2
+    assert list(jours["jour"]) == sorted(jours["jour"])
+    vues = repository.vues_consultees(utilisateur="@tst.essai").set_index("vue")
+    assert vues.loc["Scans à valider", "actions"] == 22
+    assert (vues.loc["Bordereaux de livraison", "actions"],
+            vues.loc["Bordereaux de livraison", "personnes"]) == (2, 2)
+    historique = repository.historique_connexions(utilisateur="@tst.essai")
+    assert len(historique) == 4
+    assert list(historique["debut"]) == sorted(historique["debut"], reverse=True)
+    assert historique.iloc[-1]["vues"] == {"Scans à valider": 20}
+    assert len(repository.historique_connexions(utilisateur="@tst.essai", limite=1)) == 1
+
+
+def test_personnes_dont_on_peut_previsualiser_les_droits(env):
+    psycopg = env
+    from bl_core import rbac, repository
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        cx.execute(
+            "INSERT INTO bl_scan.roles_utilisateurs (utilisateur, role, attribue_par) "
+            "VALUES ('paul@tst.essai', 'APPROS', 'test'), "
+            "       ('paul@tst.essai', 'FINANCE', 'test'), "
+            "       ('marie@tst.essai', 'ADV', 'test')")
+        cx.execute(
+            "INSERT INTO bl_scan.roles_utilisateurs (utilisateur, role, attribue_par, "
+            "attribue_le, expire_le) VALUES ('ancien@tst.essai', 'ADMIN_METIER', 'test', "
+            "now() - interval '2 days', now() - interval '1 day')")
+        cx.execute(
+            "INSERT INTO bl_scan.gestionnaires (code_gestionnaire, email, nom_affichage) "
+            "VALUES ('TSTPAU', ' Paul@TST.essai ', 'Paul Essai'), "
+            "       ('TSTNEW', 'nouveau@tst.essai', 'Nouveau Venu'), "
+            "       ('TSTNOM', NULL, 'Sans Adresse')")
+    personnes = repository.lister_personnes()
+    personnes = personnes[personnes["email"].str.endswith("@tst.essai")].set_index("email")
+    # Rôle expiré et gestionnaire sans adresse n'y figurent pas ; un
+    # gestionnaire sans rôle y figure, avec zéro rôle.
+    assert sorted(personnes.index) == ["marie@tst.essai", "nouveau@tst.essai",
+                                       "paul@tst.essai"]
+    assert personnes.loc["paul@tst.essai", "roles"] == ["APPROS", "FINANCE"]
+    assert personnes.loc["paul@tst.essai", "nom"] == "Paul Essai"
+    assert personnes.loc["nouveau@tst.essai", "roles"] == []
+    assert personnes.loc["marie@tst.essai", "nom"] == ""
+
+    # Le contexte simulé lit les mêmes rôles que la connexion réelle.
+    assert rbac.contexte_simule(utilisateur="Paul@tst.essai")["roles"] == [
+        "APPROS", "FINANCE"]
+    assert rbac.contexte_simule(utilisateur="ancien@tst.essai")["roles"] == []
+
+    repository.tracer_evenement("RBAC", "APERCU", "role:FINANCE", "admin@tst.essai",
+                                {"libelle": "le rôle FINANCE"})
+    with psycopg.connect(DSN, autocommit=True) as cx:
+        assert cx.execute(
+            "SELECT action, cible, details->>'libelle' FROM bl_scan.audit_evenements "
+            "WHERE acteur = 'admin@tst.essai' ORDER BY id DESC LIMIT 1").fetchone() == (
+                "APERCU", "role:FINANCE", "le rôle FINANCE")
+        cx.execute("DELETE FROM bl_scan.audit_evenements WHERE acteur = 'admin@tst.essai'")

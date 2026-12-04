@@ -223,6 +223,221 @@ def bls_desadv_pour_tiers(tiers: str, sens: str, limite: int = 200) -> list[str]
 
 
 # ---------------------------------------------------------------------------
+# Personnes connues de l'application (aperçu « Voir en tant que »)
+# ---------------------------------------------------------------------------
+def lister_personnes() -> pd.DataFrame:
+    """Personnes dont on peut prévisualiser les droits : celles qui ont un rôle
+    et les gestionnaires qui ont une adresse e-mail (c'est l'e-mail qui
+    identifie quelqu'un à la connexion).
+
+    Colonnes : `email`, `nom` (nom affiché du gestionnaire, sinon vide),
+    `code_gestionnaire` (sinon vide), `roles` (liste, éventuellement vide)."""
+    s = get_settings()
+    df = _run(
+        f"""
+        SELECT COALESCE(r.utilisateur, g.email) AS email,
+               COALESCE(g.nom_affichage, '') AS nom,
+               COALESCE(g.code_gestionnaire, '') AS code_gestionnaire,
+               COALESCE(r.roles, '') AS roles
+        FROM (SELECT utilisateur, string_agg(role, ',' ORDER BY role) AS roles
+              FROM {s.pg_schema}.roles_utilisateurs
+              WHERE expire_le IS NULL OR expire_le > now()
+              GROUP BY utilisateur) r
+        FULL JOIN (SELECT DISTINCT ON (lower(btrim(email)))
+                          lower(btrim(email)) AS email, nom_affichage, code_gestionnaire
+                   FROM {s.pg_schema}.gestionnaires
+                   WHERE actif = true AND btrim(COALESCE(email, '')) <> ''
+                   ORDER BY lower(btrim(email)), code_gestionnaire) g
+          ON g.email = r.utilisateur
+        ORDER BY 1
+        """, fetch=True)
+    if df is None or df.empty:
+        return pd.DataFrame(columns=["email", "nom", "code_gestionnaire", "roles"])
+    df["roles"] = df["roles"].map(lambda texte: [r for r in str(texte).split(",") if r])
+    return df
+
+
+# ---------------------------------------------------------------------------
+# Connexions à l'application (table `connexions`, migration V006)
+# ---------------------------------------------------------------------------
+_SCHEMA_CONNEXIONS = {"ok": False, "verifie": 0.0}
+
+
+def connexions_disponibles() -> bool:
+    """True si la migration V006 a été jouée. Sans elle, les connexions ne sont
+    pas suivies et rien d'autre ne change. Un résultat négatif est revérifié
+    au plus une fois par minute."""
+    if _SCHEMA_CONNEXIONS["ok"]:
+        return True
+    if _SCHEMA_CONNEXIONS["verifie"] and \
+            time.monotonic() - _SCHEMA_CONNEXIONS["verifie"] < 60:
+        return False
+    s = get_settings()
+    try:
+        _run(f"SELECT session_id FROM {s.pg_schema}.connexions LIMIT 0", fetch=True)
+    except Exception:
+        _SCHEMA_CONNEXIONS["verifie"] = time.monotonic()
+        return False
+    _SCHEMA_CONNEXIONS["ok"] = True
+    return True
+
+
+def _fuseau() -> str:
+    return os.environ.get("BL_FUSEAU", "Europe/Paris")
+
+
+def signaler_connexion(session_id: str, utilisateur: str, roles: list[str],
+                       vue: str = "", action: bool = True) -> None:
+    """Enregistre un signe de vie d'une session de l'application.
+
+    `action=True` : la personne vient d'agir (clic, saisie, changement de
+    vue) — la session est créée au besoin, son compteur d'actions et celui de
+    la vue avancent. `action=False` : simple battement d'un onglet resté
+    ouvert, qui ne fait que repousser `dernier_signe`."""
+    s = get_settings()
+    if not action:
+        _run(f"UPDATE {s.pg_schema}.connexions SET dernier_signe = now() "
+             "WHERE session_id = %(sid)s", params={"sid": session_id})
+        return
+    vue = (vue or "—")[:80]
+    _run(
+        f"""
+        INSERT INTO {s.pg_schema}.connexions
+          (session_id, utilisateur, roles, derniere_vue, vues)
+        VALUES (%(sid)s, %(u)s, %(r)s, %(vue)s, jsonb_build_object(%(vue)s::text, 1))
+        ON CONFLICT (session_id) DO UPDATE SET
+          dernier_signe = now(), derniere_action = now(),
+          nb_actions = connexions.nb_actions + 1,
+          roles = EXCLUDED.roles, derniere_vue = EXCLUDED.derniere_vue,
+          vues = jsonb_set(
+            connexions.vues, ARRAY[%(vue)s::text],
+            to_jsonb(COALESCE((connexions.vues ->> %(vue)s::text)::int, 0) + 1))
+        """,
+        params={"sid": session_id, "u": (utilisateur or "").strip().lower(),
+                "r": ", ".join(roles or []), "vue": vue})
+
+
+def connexions_en_cours(minutes: int = 5) -> pd.DataFrame:
+    """Sessions qui ont donné signe de vie depuis moins de `minutes` minutes :
+    les personnes connectées en ce moment. Une ligne par session — quelqu'un
+    qui a deux onglets ouverts apparaît deux fois."""
+    s = get_settings()
+    df = _run(
+        f"""
+        SELECT utilisateur, roles, derniere_vue, nb_actions,
+               debut AT TIME ZONE %(tz)s AS debut,
+               EXTRACT(EPOCH FROM now() - debut)::int AS duree_s,
+               EXTRACT(EPOCH FROM now() - derniere_action)::int AS inactif_s
+        FROM {s.pg_schema}.connexions
+        WHERE dernier_signe >= now() - make_interval(mins => %(m)s)
+        ORDER BY derniere_action DESC
+        """, params={"m": minutes, "tz": _fuseau()}, fetch=True)
+    return df if df is not None else pd.DataFrame()
+
+
+def _periode_connexions(date_min, date_max, utilisateur: str = "") -> tuple[str, dict]:
+    """Filtre commun : sessions COMMENCÉES dans la période (jours locaux)."""
+    conditions, params = ["true"], {"tz": _fuseau()}
+    if date_min:
+        conditions.append("(debut AT TIME ZONE %(tz)s)::date >= %(dmin)s")
+        params["dmin"] = date_min
+    if date_max:
+        conditions.append("(debut AT TIME ZONE %(tz)s)::date <= %(dmax)s")
+        params["dmax"] = date_max
+    if utilisateur:
+        conditions.append("utilisateur LIKE %(u)s")
+        params["u"] = f"%{utilisateur.strip().lower()}%"
+    return " AND ".join(conditions), params
+
+
+def stats_connexions(date_min: Optional[datetime.date] = None,
+                     date_max: Optional[datetime.date] = None,
+                     utilisateur: str = "") -> pd.DataFrame:
+    """Activité par personne sur la période : nombre de sessions, de jours
+    différents, première et dernière connexion, temps passé, actions."""
+    s = get_settings()
+    where, params = _periode_connexions(date_min, date_max, utilisateur)
+    df = _run(
+        f"""
+        SELECT utilisateur,
+               count(*) AS sessions,
+               count(DISTINCT (debut AT TIME ZONE %(tz)s)::date) AS jours,
+               min(debut) AT TIME ZONE %(tz)s AS premiere,
+               max(dernier_signe) AT TIME ZONE %(tz)s AS derniere,
+               sum(EXTRACT(EPOCH FROM dernier_signe - debut))::bigint AS duree_s,
+               sum(nb_actions) AS actions
+        FROM {s.pg_schema}.connexions WHERE {where}
+        GROUP BY utilisateur ORDER BY max(dernier_signe) DESC
+        """, params=params, fetch=True)
+    return df if df is not None else pd.DataFrame()
+
+
+def connexions_par_jour(date_min: Optional[datetime.date] = None,
+                        date_max: Optional[datetime.date] = None,
+                        utilisateur: str = "") -> pd.DataFrame:
+    """Par jour : personnes différentes connectées, sessions, actions."""
+    s = get_settings()
+    where, params = _periode_connexions(date_min, date_max, utilisateur)
+    df = _run(
+        f"""
+        SELECT (debut AT TIME ZONE %(tz)s)::date AS jour,
+               count(DISTINCT utilisateur) AS personnes,
+               count(*) AS sessions, sum(nb_actions) AS actions
+        FROM {s.pg_schema}.connexions WHERE {where}
+        GROUP BY 1 ORDER BY 1
+        """, params=params, fetch=True)
+    return df if df is not None else pd.DataFrame()
+
+
+def vues_consultees(date_min: Optional[datetime.date] = None,
+                    date_max: Optional[datetime.date] = None,
+                    utilisateur: str = "") -> pd.DataFrame:
+    """Actions par vue sur la période, et nombre de personnes qui l'ont
+    utilisée."""
+    s = get_settings()
+    where, params = _periode_connexions(date_min, date_max, utilisateur)
+    df = _run(
+        f"""
+        SELECT v.key AS vue, sum(v.value::int) AS actions,
+               count(DISTINCT c.utilisateur) AS personnes
+        FROM {s.pg_schema}.connexions c, jsonb_each_text(c.vues) v
+        WHERE {where}
+        GROUP BY v.key ORDER BY sum(v.value::int) DESC
+        """, params=params, fetch=True)
+    return df if df is not None else pd.DataFrame()
+
+
+def historique_connexions(date_min: Optional[datetime.date] = None,
+                          date_max: Optional[datetime.date] = None,
+                          utilisateur: str = "", limite: int = 1000) -> pd.DataFrame:
+    """Les sessions, de la plus récente à la plus ancienne."""
+    s = get_settings()
+    where, params = _periode_connexions(date_min, date_max, utilisateur)
+    df = _run(
+        f"""
+        SELECT utilisateur, roles,
+               debut AT TIME ZONE %(tz)s AS debut,
+               dernier_signe AT TIME ZONE %(tz)s AS fin,
+               EXTRACT(EPOCH FROM dernier_signe - debut)::int AS duree_s,
+               nb_actions, derniere_vue, vues
+        FROM {s.pg_schema}.connexions WHERE {where}
+        ORDER BY debut DESC LIMIT %(lim)s
+        """, params={**params, "lim": limite}, fetch=True)
+    return df if df is not None else pd.DataFrame()
+
+
+def tracer_evenement(categorie: str, action: str, cible: str, acteur: str,
+                     details: Optional[dict] = None) -> None:
+    """Journal des événements d'administration (`audit_evenements`)."""
+    s = get_settings()
+    _run(f"INSERT INTO {s.pg_schema}.audit_evenements "
+         "(categorie, action, cible, acteur, details) "
+         "VALUES (%(c)s, %(a)s, %(cible)s, %(acteur)s, %(d)s::jsonb)",
+         params={"c": categorie, "a": action, "cible": cible, "acteur": acteur,
+                 "d": json.dumps(details or {}, ensure_ascii=False, default=str)})
+
+
+# ---------------------------------------------------------------------------
 # Commandes de l'ERP (table `commandes`, migration V005)
 # ---------------------------------------------------------------------------
 _SCHEMA_COMMANDES = {"ok": False, "verifie": 0.0}

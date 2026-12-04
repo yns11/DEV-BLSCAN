@@ -36,18 +36,128 @@ utilisateur = get_current_user()
 # Les réglages enregistrés dans l'application (Gestion ▸ Paramètres) priment
 # sur app.yaml : ils sont appliqués avant toute lecture de la configuration.
 parametres.appliquer()
-CTX_RBAC = rbac.contexte_rbac(utilisateur)
 SETTINGS = get_settings()
+# Droits RÉELS de la personne connectée. Seul un administrateur métier peut
+# ouvrir l'aperçu « Voir en tant que » : il a déjà tous les droits, l'aperçu
+# ne peut donc que les restreindre.
+CTX_REEL = rbac.contexte_rbac(utilisateur)
+EST_ADMIN = rbac.ROLE_ADMIN in CTX_REEL["roles"]
+# Aperçu en cours : {"type": "role" | "personne", "valeur": …, "libelle": …}.
+APERCU = st.session_state.get("apercu") if EST_ADMIN else None
+if APERCU and APERCU.get("type") == "personne":
+    CTX_RBAC = rbac.contexte_simule(utilisateur=APERCU["valeur"])
+elif APERCU:
+    CTX_RBAC = rbac.contexte_simule(roles=[APERCU["valeur"]])
+else:
+    CTX_RBAC = CTX_REEL
 # Lancer la relève ou l'analyse à la demande : administrateurs métier, et
 # opérateurs désignés par BL_PIPELINE_OPERATEURS.
+_identite_droits = (APERCU["valeur"] if APERCU and APERCU.get("type") == "personne"
+                    else "" if APERCU else utilisateur)
 PEUT_LANCER_PIPELINE = (rbac.ROLE_ADMIN in CTX_RBAC["roles"]
-                        or utilisateur.strip().lower() in SETTINGS.pipeline_operateurs)
+                        or _identite_droits.strip().lower() in SETTINGS.pipeline_operateurs)
 # Champ « Commande » et table des commandes : actifs une fois la migration
 # V005 jouée. D'ici là, l'application fonctionne comme avant.
 try:
     AVEC_COMMANDES = repository.commandes_disponibles()
 except Exception:
     AVEC_COMMANDES = False
+# Suivi des connexions : actif une fois la migration V006 jouée.
+try:
+    AVEC_CONNEXIONS = repository.connexions_disponibles()
+except Exception:
+    AVEC_CONNEXIONS = False
+# Un onglet resté ouvert sans activité cesse de se signaler après ce délai :
+# la base n'est pas tenue éveillée par un écran oublié.
+BATTEMENT_SECONDES = 120
+INACTIVITE_MAX_SECONDES = 30 * 60
+
+
+def suivre_connexion(vue_courante: str = "") -> None:
+    """Enregistre l'action en cours dans le journal des connexions. Un échec
+    n'affecte jamais l'utilisation de l'application."""
+    st.session_state["_derniere_action"] = time.time()
+    if not AVEC_CONNEXIONS:
+        return
+    session = st.session_state.setdefault("_session_connexion", str(uuid.uuid4()))
+    try:
+        # Toujours la personne RÉELLEMENT connectée, même pendant un aperçu.
+        repository.signaler_connexion(session, utilisateur, CTX_REEL["roles"],
+                                      vue_courante, action=True)
+    except Exception:
+        logger.warning("Connexion non enregistrée", exc_info=True)
+
+
+@st.fragment(run_every=BATTEMENT_SECONDES)
+def battement_connexion() -> None:
+    """Signale périodiquement que l'application est toujours ouverte, sans
+    relancer la page. S'arrête après un long moment sans action."""
+    session = st.session_state.get("_session_connexion")
+    inactif = time.time() - st.session_state.get("_derniere_action", 0)
+    # Rien à dire juste après une action (elle vient d'être enregistrée), ni
+    # après un long moment sans action.
+    if (not AVEC_CONNEXIONS or not session or inactif < BATTEMENT_SECONDES / 2
+            or inactif > INACTIVITE_MAX_SECONDES):
+        return
+    try:
+        repository.signaler_connexion(session, utilisateur, [], action=False)
+    except Exception:
+        pass
+
+
+def _libelle_personne(email: str, nom: str = "", roles=None) -> str:
+    roles = list(roles or [])
+    return (f"👤 {nom} — {email}" if nom else f"👤 {email}") + (
+        f"  ({', '.join(roles)})" if roles else "  (aucun rôle)")
+
+
+def _changer_apercu() -> None:
+    """Rappel du sélecteur « Voir en tant que » : exécuté avant le rendu, qui
+    applique donc aussitôt les droits choisis."""
+    choix = st.session_state.get("apercu_choix") or ""
+    genre, _, valeur = choix.partition(":")
+    # Un scan pris en charge est rendu à la file : la personne simulée n'y
+    # aurait peut-être pas accès.
+    ouvert = st.session_state.pop("scan_ouvert", None)
+    st.session_state.pop("scan_pages_cache", None)
+    if ouvert is not None:
+        try:
+            repository.liberer_scan(int(ouvert))
+        except Exception:
+            pass
+    if genre not in ("role", "personne") or not valeur:
+        st.session_state.pop("apercu", None)
+        return
+    libelle = (f"le rôle {valeur}" if genre == "role"
+               else st.session_state.get("_apercu_libelles", {}).get(choix, valeur))
+    st.session_state["apercu"] = {"type": genre, "valeur": valeur, "libelle": libelle}
+    try:
+        repository.tracer_evenement("RBAC", "APERCU", choix, utilisateur,
+                                    {"libelle": libelle})
+    except Exception:
+        logger.warning("Aperçu non tracé", exc_info=True)
+
+
+def _quitter_apercu() -> None:
+    st.session_state["apercu_choix"] = ""
+    _changer_apercu()
+
+
+def bandeau_apercu() -> None:
+    """Rappel permanent de l'aperçu en cours, avec la sortie à portée de clic."""
+    if not APERCU:
+        return
+    roles = ", ".join(CTX_RBAC["roles"]) or "aucun rôle"
+    with st.container(border=True):
+        gauche, droite = st.columns([5, 1.3], vertical_alignment="center")
+        gauche.markdown(
+            f"👁️ **Aperçu des droits — vous voyez l'application comme "
+            f"{APERCU['libelle']}** ({roles}). Les vues et les actions sont "
+            "celles de ces droits. Vous restez connecté sous votre identité : "
+            "**toute action que vous faites ici est réellement exécutée, et "
+            "tracée à votre nom.**")
+        droite.button("↩️ Quitter l'aperçu", key="apercu_quitter", type="primary",
+                      width="stretch", on_click=_quitter_apercu)
 TAILLE_PAGE = 50
 EFFACER = "__effacer__"          # sentinelle : « retirer la clé » (défaut du widget)
 
@@ -271,6 +381,8 @@ def memoriser_filtres(vue_id: str, cles: list[str]) -> None:
             for cle in cles if cle in st.session_state}
     if etat and etat != memoire.get(vue_id):
         memoire[vue_id] = etat
+        if APERCU:
+            return             # un aperçu ne modifie pas les filtres enregistrés
         try:
             repository.sauver_ecran(utilisateur, vue_id, NOM_DERNIER_ETAT,
                                     json.dumps(etat, default=str), False)
@@ -379,6 +491,13 @@ VUES_VISIBLES = [v for _, vues in NAV_VISIBLE for _, v in vues]
 
 if not VUES_VISIBLES:
     ui.entete_app("Administration des BL")
+    suivre_connexion("")
+    if APERCU:
+        bandeau_apercu()
+        st.info("Avec ces droits, **aucune vue n'est accessible** : la personne "
+                "verrait le message « Aucune vue ne vous est autorisée » et "
+                "devrait demander un rôle.")
+        st.stop()
     if CTX_RBAC.get("indisponible"):
         st.error(
             "Le contrôle des droits est indisponible. L'accès est fermé par sécurité."
@@ -453,6 +572,39 @@ with st.sidebar:
             if st.button(f"{icone}  {libelle}", key=f"nav_{v}", width="stretch",
                          type="primary" if actif else "secondary"):
                 aller_a(v)
+    if EST_ADMIN:
+        # Aperçu des droits : réservé aux administrateurs métier.
+        st.divider()
+        ui.section_nav("Aperçu des droits")
+        try:
+            personnes = repository.lister_personnes()
+        except Exception:
+            personnes = pd.DataFrame(columns=["email", "nom", "roles"])
+        libelles = {"": "— Moi-même (aucun aperçu)"}
+        libelles.update({f"role:{r}": f"🔐 Rôle {r}" for r in rbac.ROLES})
+        for _, personne in personnes.iterrows():
+            if str(personne["email"]).strip().lower() == utilisateur.strip().lower():
+                continue
+            libelles[f"personne:{personne['email']}"] = _libelle_personne(
+                personne["email"], personne["nom"], personne["roles"])
+        st.session_state["_apercu_libelles"] = {
+            cle: (texte.split("  (")[0].removeprefix("👤 "))
+            for cle, texte in libelles.items() if cle.startswith("personne:")}
+        # L'aperçu en cours est tenu par `st.session_state["apercu"]`, pas par
+        # ce sélecteur : Streamlit oublie la valeur d'un widget dès qu'un
+        # rendu s'interrompt avant lui (changement de vue). Le sélecteur est
+        # donc recalé sur l'aperçu à chaque rendu.
+        courant = f"{APERCU['type']}:{APERCU['valeur']}" if APERCU else ""
+        if courant not in libelles:         # personne retirée entre-temps
+            st.session_state.pop("apercu", None)
+            st.rerun()
+        st.session_state["apercu_choix"] = courant
+        st.selectbox(
+            "Voir l'application en tant que", list(libelles),
+            key="apercu_choix", format_func=libelles.get, on_change=_changer_apercu,
+            help="Affiche les vues et les actions qu'aurait cette personne, ou "
+                 "une personne ayant ce rôle. Vos propres droits ne changent "
+                 "pas, et ce que vous faites reste tracé à votre nom.")
 
 vue = st.session_state.nav_vue
 section = SECTION_DE_LA_VUE.get(vue, "")
@@ -463,7 +615,11 @@ PLEIN_ECRAN = vue in VUES_PLEIN_ECRAN
 # Titre et contexte sur une seule ligne, y compris sur les vues plein écran :
 # l'en-tête tient désormais sur une bande, la place gagnée reste à l'image.
 ui.entete_app("Administration des BL", utilisateur=utilisateur,
-              environnement=SETTINGS.environment, roles=CTX_RBAC["roles"])
+              environnement=SETTINGS.environment, roles=CTX_RBAC["roles"],
+              apercu=APERCU["libelle"] if APERCU else "")
+suivre_connexion(vue)
+battement_connexion()
+bandeau_apercu()
 ui.show_flash()
 
 
@@ -2640,9 +2796,195 @@ def vue_commandes() -> None:
                    "filtres" if len(df) >= limite else ""))
 
 
+def _duree(secondes) -> str:
+    """Durée lisible : « 45 s », « 12 min », « 2 h 05 »."""
+    if secondes is None or pd.isna(secondes):
+        return "—"
+    secondes = max(int(secondes), 0)
+    if secondes < 60:
+        return f"{secondes} s"
+    if secondes < 3600:
+        return f"{secondes // 60} min"
+    return f"{secondes // 3600} h {secondes % 3600 // 60:02d}"
+
+
+def _nom_vue(nom) -> str:
+    """Libellé d'une vue dans les statistiques de connexion."""
+    return "(aucune vue accessible)" if nom == "—" else LIBELLES_VUES.get(nom, nom)
+
+
+# Sans action depuis ce délai, une personne connectée est dite « inactive ».
+SEUIL_ACTIF_SECONDES = 5 * 60
+
+
+def vue_connexions() -> None:
+    """Qui utilise l'application : en ce moment, sur une période, et l'historique
+    des sessions."""
+    st.caption("Chaque ouverture de l'application dans un navigateur est une "
+               "**session**. Une personne est dite connectée tant que "
+               "l'application reste ouverte chez elle ; un onglet laissé sans "
+               "action plus de 30 minutes n'est plus compté.")
+    if not AVEC_CONNEXIONS:
+        st.warning("Le suivi des connexions n'est pas activé : exécutez "
+                   "`sql/migrations/V006__connexions.sql` dans l'éditeur SQL "
+                   "Lakebase. Les connexions sont enregistrées à partir de ce "
+                   "moment-là.")
+        return
+    memoriser_filtres("gestion:connexions", ["per_cnx", "perso_cnx", "cnx_personne"])
+
+    # --- En ce moment -------------------------------------------------------
+    entete = st.columns([5, 1.2], vertical_alignment="bottom")
+    entete[0].markdown("##### 🟢 En ce moment")
+    if entete[1].button("🔄 Actualiser", key="cnx_actualiser", width="stretch"):
+        st.rerun()
+    try:
+        presents = repository.connexions_en_cours(minutes=5)
+    except Exception as e:
+        st.error(f"Erreur de lecture de la base : {e}")
+        return
+    actifs = presents[presents["inactif_s"] <= SEUIL_ACTIF_SECONDES] if not presents.empty \
+        else presents
+    k = st.columns(4)
+    k[0].metric("Personnes connectées",
+                presents["utilisateur"].nunique() if not presents.empty else 0)
+    k[1].metric("dont actives (5 dernières minutes)",
+                actifs["utilisateur"].nunique() if not presents.empty else 0)
+    k[2].metric("Sessions ouvertes", len(presents))
+    if presents.empty:
+        st.info("Personne n'est connecté en ce moment.")
+    else:
+        st.dataframe(pd.DataFrame({
+            "Personne": presents["utilisateur"],
+            "Rôles": presents["roles"],
+            "État": presents["inactif_s"].map(
+                lambda s: "🟢 active" if s <= SEUIL_ACTIF_SECONDES
+                else f"🟡 inactive depuis {_duree(s)}"),
+            "Vue": presents["derniere_vue"].fillna("").map(_nom_vue),
+            "Connectée depuis": presents["debut"],
+            "Durée": presents["duree_s"].map(_duree),
+            "Actions": presents["nb_actions"],
+        }), hide_index=True, width="stretch", column_config={
+            "Connectée depuis": st.column_config.DatetimeColumn(
+                "Connectée depuis", format="DD/MM/YYYY HH:mm"),
+            "Vue": st.column_config.TextColumn("Vue", help="Dernière vue consultée."),
+        })
+
+    # --- Statistiques sur une période ----------------------------------------
+    st.divider()
+    st.markdown("##### 📊 Statistiques")
+    c1, c2 = st.columns([3, 2])
+    with c1:
+        dmin, dmax, _sel = filtre_periode("cnx", defaut=("Ce mois",))
+    f_personne = c2.text_input("Personne contient", key="cnx_personne",
+                               placeholder="ex. dupont").strip()
+    try:
+        par_personne = repository.stats_connexions(dmin, dmax, f_personne)
+        par_jour = repository.connexions_par_jour(dmin, dmax, f_personne)
+        par_vue = repository.vues_consultees(dmin, dmax, f_personne)
+        historique = repository.historique_connexions(dmin, dmax, f_personne)
+    except Exception as e:
+        st.error(f"Erreur de lecture de la base : {e}")
+        return
+    if par_personne.empty:
+        st.info("Aucune connexion sur cette période."
+                + ("" if dmin else " Choisissez une période ci-dessus."))
+        return
+
+    sessions = int(par_personne["sessions"].sum())
+    duree_totale = int(par_personne["duree_s"].sum())
+    k = st.columns(4)
+    k[0].metric("Personnes différentes", len(par_personne))
+    k[1].metric("Sessions", sessions)
+    k[2].metric("Temps passé", _duree(duree_totale),
+                help="Somme des durées de session (de l'ouverture au dernier "
+                     "signe de vie).")
+    k[3].metric("Durée moyenne d'une session", _duree(duree_totale / max(sessions, 1)))
+
+    if len(par_jour) > 1:
+        import altair as alt
+        st.caption("Personnes différentes et sessions, par jour")
+        # Un jour = une étiquette (et non un axe du temps à l'heure près) ;
+        # l'ordre est celui des dates.
+        jours = pd.DataFrame({
+            "Jour": par_jour["jour"].map(lambda d: f"{d:%d/%m}"),
+            "Personnes": par_jour["personnes"].astype(int),
+            "Sessions": par_jour["sessions"].astype(int),
+        }).melt("Jour", var_name="Mesure", value_name="Nombre")
+        st.altair_chart(
+            alt.Chart(jours).mark_bar().encode(
+                x=alt.X("Jour:N", sort=None, title=None,
+                        axis=alt.Axis(labelAngle=0)),
+                xOffset=alt.XOffset("Mesure:N", sort=None),
+                y=alt.Y("Nombre:Q", title=None, axis=alt.Axis(tickMinStep=1)),
+                color=alt.Color("Mesure:N", title=None, sort=None,
+                                scale=alt.Scale(range=["#0F62A6", "#43B02A"]),
+                                legend=alt.Legend(orient="top")),
+                tooltip=["Jour", "Mesure", "Nombre"],
+            ).properties(height=260), use_container_width=True)
+
+    gauche, droite = st.columns([3, 2], gap="medium")
+    with gauche:
+        st.markdown("**Par personne**")
+        st.dataframe(pd.DataFrame({
+            "Personne": par_personne["utilisateur"],
+            "Sessions": par_personne["sessions"],
+            "Jours": par_personne["jours"],
+            "Temps passé": par_personne["duree_s"].map(_duree),
+            "Actions": par_personne["actions"],
+            "Première connexion": par_personne["premiere"],
+            "Dernière activité": par_personne["derniere"],
+        }), hide_index=True, width="stretch", column_config={
+            "Jours": st.column_config.NumberColumn(
+                "Jours", help="Nombre de jours différents avec au moins une session."),
+            "Première connexion": st.column_config.DatetimeColumn(
+                "Première connexion", format="DD/MM/YYYY HH:mm"),
+            "Dernière activité": st.column_config.DatetimeColumn(
+                "Dernière activité", format="DD/MM/YYYY HH:mm"),
+        })
+    with droite:
+        st.markdown("**Par vue**")
+        st.dataframe(pd.DataFrame({
+            "Vue": par_vue["vue"].map(_nom_vue),
+            "Actions": par_vue["actions"],
+            "Personnes": par_vue["personnes"],
+        }), hide_index=True, width="stretch", column_config={
+            "Actions": st.column_config.NumberColumn(
+                "Actions", help="Clics, saisies et changements de vue."),
+        })
+
+    # --- Historique des sessions ----------------------------------------------
+    with st.expander(f"🕘 Historique des sessions ({len(historique)})"):
+        tableau = pd.DataFrame({
+            "Personne": historique["utilisateur"],
+            "Rôles": historique["roles"],
+            "Début": historique["debut"],
+            "Fin": historique["fin"],
+            "Durée": historique["duree_s"].map(_duree),
+            "Actions": historique["nb_actions"],
+            "Vues": historique["vues"].map(
+                lambda v: ", ".join(f"{_nom_vue(nom)} ({n})"
+                                    for nom, n in sorted(
+                                        (v or {}).items(), key=lambda x: -int(x[1])))
+                if isinstance(v, dict) else ""),
+        })
+        st.dataframe(tableau, hide_index=True, width="stretch", column_config={
+            "Début": st.column_config.DatetimeColumn("Début", format="DD/MM/YYYY HH:mm"),
+            "Fin": st.column_config.DatetimeColumn(
+                "Fin", format="DD/MM/YYYY HH:mm",
+                help="Dernier signe de vie de la session."),
+        })
+        if len(historique) >= 1000:
+            st.caption("Affichage limité aux 1 000 sessions les plus récentes : "
+                       "réduisez la période pour voir le reste.")
+        st.download_button(
+            "⬇️ Exporter (CSV)", key="cnx_export",
+            data=tableau.to_csv(index=False, sep=";").encode("utf-8-sig"),
+            file_name="connexions.csv", mime="text/csv")
+
+
 ONGLETS_GESTION = ["🏭 Fournisseurs", "🤝 Clients", "🧾 Commandes",
                    "👤 Gestionnaires", "💼 Portefeuilles", "📍 Adresses",
-                   "🏢 Sites logistiques", "🔐 Rôles",
+                   "🏢 Sites logistiques", "🔐 Rôles", "👥 Connexions",
                    "🤖 Qualité IA", "⚙️ Paramètres"]
 
 
@@ -2708,6 +3050,8 @@ def vue_gestion() -> None:
         vue_sites_logistiques()
     elif nom == "Rôles":
         vue_roles()
+    elif nom == "Connexions":
+        vue_connexions()
     elif nom == "Qualité IA":
         vue_qualite_ia()
     else:
@@ -2844,6 +3188,10 @@ def render_vue_courante() -> None:
     elif vue == VUE_GESTION:
         vue_gestion()
 
+
+if not AVEC_CONNEXIONS and EST_ADMIN and not APERCU and vue == VUE_GESTION:
+    st.caption("ℹ️ Suivi des connexions inactif : exécutez "
+               "`sql/migrations/V006__connexions.sql` (onglet Connexions).")
 
 if not AVEC_COMMANDES and rbac.ROLE_ADMIN in CTX_RBAC["roles"]:
     st.warning("🧾 Le champ « Commande » et la table des commandes sont "

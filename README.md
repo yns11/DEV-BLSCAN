@@ -46,9 +46,10 @@ Copieur ──mail──▶ Boîte M365 ──Graph──▶ ingestion_scans ─
   générateur de données de simulation (`jobs/README.md`).
 - `sql/migrations` : `V001__baseline_scan.sql`, baseline consolidée du schéma
   `bl_scan`, puis `V002` (lots de plusieurs bordereaux), `V003` (réglages),
-  `V004` (retrait du PLA) et `V005` (commandes de l'ERP, champ Commande des
-  BL, rattrapage) ; `sql/simulation` : purge du jeu de test.
-- `tests` : 197 tests, dont plusieurs de bout en bout sur une vraie base
+  `V004` (retrait du PLA), `V005` (commandes de l'ERP, champ Commande des
+  BL, rattrapage) et `V006` (journal des connexions) ; `sql/simulation` :
+  purge du jeu de test.
+- `tests` : 206 tests, dont plusieurs de bout en bout sur une vraie base
   PostgreSQL et, pour la synchronisation ERP, sur un vrai moteur Spark
   (`tests/README.md`) ; `docs` : guide rapide utilisateur (PDF).
 

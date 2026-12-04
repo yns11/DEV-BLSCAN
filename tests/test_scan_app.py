@@ -650,3 +650,210 @@ def test_revenir_a_la_proposition_annule_les_deplacements():
     assert not at.exception, at.exception
     assert list(at.dataframe[0].value["Pages"]) == [
         "pages 1 à 2", "pages 3 à 4", "pages 5 à 6"]
+
+
+# ---------------------------------------------------------------------------
+# Aperçu « Voir en tant que » et suivi des connexions
+# ---------------------------------------------------------------------------
+def _app_apercu(signaux=None, evenements=None, **etat):
+    # Départ sur l'écran de validation d'un scan : l'outil de test ne sait pas
+    # rejouer les filtres à boutons (non sélectionnés) des autres vues.
+    etat.setdefault("nav_vue", "Scans à valider")
+    etat.setdefault("scan_ouvert", 7)
+    from bl_core import repository
+    _stub(repository)
+    repository.lister_personnes = lambda: pd.DataFrame([
+        {"email": "marie.finance@emotors.com", "nom": "", "code_gestionnaire": "",
+         "roles": ["FINANCE"]},
+        {"email": "paul.appro@emotors.com", "nom": "Paul Appro",
+         "code_gestionnaire": "PAP", "roles": ["APPROS"]},
+        {"email": "sans.role@emotors.com", "nom": "Sans Rôle",
+         "code_gestionnaire": "SRO", "roles": []}])
+    roles = {"marie.finance@emotors.com": ["FINANCE"],
+             "paul.appro@emotors.com": ["APPROS"]}
+    repository.roles_utilisateur = lambda u: roles.get(u, [])
+    repository.connexions_disponibles = lambda: signaux is not None
+    repository.signaler_connexion = (
+        lambda session, utilisateur, roles, vue="", action=True:
+        signaux.append((session, utilisateur, vue, action)))
+    repository.tracer_evenement = (
+        lambda *a, **k: (evenements if evenements is not None else []).append(a))
+    at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
+                           default_timeout=30)
+    for cle, valeur in etat.items():
+        at.session_state[cle] = valeur
+    at.run()
+    assert not at.exception, at.exception
+    return at
+
+
+def _menu(at):
+    return [b.label.split("  ")[1].split("  ·")[0].strip()
+            for b in at.sidebar.button if (b.key or "").startswith("nav_")]
+
+
+def test_un_admin_voit_l_application_comme_un_role():
+    evenements = []
+    at = _app_apercu(evenements=evenements)
+    assert "Gestion et paramètres" in _menu(at)
+    selecteur = next(s for s in at.sidebar.selectbox if s.key == "apercu_choix")
+    assert "role:FINANCE" in selecteur.options or any(
+        "FINANCE" in o for o in selecteur.options)
+    selecteur.set_value("role:FINANCE").run()
+    assert not at.exception, at.exception
+    # La finance lit les BL, le rapprochement et le suivi — rien d'autre.
+    assert _menu(at) == ["Suivi des scans", "Bordereaux de livraison",
+                         "Rapprochement BL / avis"]
+    bandeau = " ".join(m.value for m in at.markdown)
+    assert "Aperçu des droits" in bandeau and "le rôle FINANCE" in bandeau
+    assert "tracée à votre nom" in bandeau
+    # L'aperçu est tracé, au nom de l'administrateur.
+    assert evenements and evenements[0][:4] == (
+        "RBAC", "APERCU", "role:FINANCE", "appro@emotors.com")
+
+
+def test_changer_de_vue_ne_fait_pas_sortir_de_l_apercu():
+    """Défaut réel, corrigé : le sélecteur perdait sa valeur quand le rendu
+    s'interrompait avant lui (clic dans le menu), et l'aperçu avec."""
+    evenements = []
+    at = _app_apercu(evenements=evenements)
+    next(s for s in at.sidebar.selectbox if s.key == "apercu_choix").set_value(
+        "role:APPROS").run()
+    next(b for b in at.sidebar.button if b.key == "nav_Bordereaux de livraison"
+         ).click().run()
+    assert not at.exception, at.exception
+    assert at.session_state["nav_vue"] == "Bordereaux de livraison"
+    assert at.session_state["apercu"]["valeur"] == "APPROS"
+    assert "Aperçu des droits" in " ".join(m.value for m in at.markdown)
+    assert "Gestion et paramètres" not in _menu(at)
+    assert next(s for s in at.sidebar.selectbox if s.key == "apercu_choix"
+                ).value == "role:APPROS"
+    assert len(evenements) == 1                    # pas de nouvelle trace
+
+
+def test_un_admin_voit_l_application_comme_une_personne():
+    at = _app_apercu()
+    selecteur = next(s for s in at.sidebar.selectbox if s.key == "apercu_choix")
+    selecteur.set_value("personne:paul.appro@emotors.com").run()
+    assert not at.exception, at.exception
+    # Un approvisionneur : tout sauf la gestion.
+    assert _menu(at) == ["Suivi des scans", "Scans à valider",
+                         "Bordereaux de livraison", "Avis d'expédition",
+                         "Rapprochement BL / avis"]
+    assert "Paul Appro" in " ".join(m.value for m in at.markdown)
+    # Sortie : tout revient.
+    next(b for b in at.button if b.key == "apercu_quitter").click().run()
+    assert not at.exception, at.exception
+    assert "Gestion et paramètres" in _menu(at)
+    assert "apercu" not in at.session_state
+    # Une personne sans rôle : aucune vue, mais l'administrateur peut ressortir.
+    at = _app_apercu(apercu={"type": "personne", "valeur": "sans.role@emotors.com",
+                             "libelle": "Sans Rôle"})
+    assert not at.exception, at.exception
+    assert "aucune vue n'est accessible" in " ".join(i.value for i in at.info)
+    assert not _menu(at)
+    next(b for b in at.button if b.key == "apercu_quitter").click().run()
+    assert "Gestion et paramètres" in _menu(at)
+
+
+def test_l_apercu_est_refuse_a_qui_n_est_pas_administrateur(monkeypatch):
+    """Même si l'état de session le réclame, un non-administrateur garde ses
+    propres droits et ne voit pas le sélecteur."""
+    from bl_core import config
+    monkeypatch.setenv("BL_RBAC_MODE", "strict")
+    monkeypatch.setenv("BL_LOCAL_USER", "marie.finance@emotors.com")
+    config.get_settings.cache_clear()
+    try:
+        at = _app_apercu(apercu={"type": "role", "valeur": "ADMIN_METIER",
+                                 "libelle": "le rôle ADMIN_METIER"})
+        assert _menu(at) == ["Suivi des scans", "Bordereaux de livraison",
+                             "Rapprochement BL / avis"]
+        assert not [s for s in at.sidebar.selectbox if s.key == "apercu_choix"]
+        assert not [b for b in at.button if b.key == "apercu_quitter"]
+    finally:
+        monkeypatch.undo()
+        config.get_settings.cache_clear()
+
+
+def test_le_contexte_simule_ne_donne_que_les_droits_de_la_personne():
+    from bl_core import rbac, repository
+    repository.roles_utilisateur = lambda u: {"a@x": ["APPROS", "INCONNU"]}.get(u, [])
+    ctx = rbac.contexte_simule(utilisateur=" A@X ")
+    assert ctx["roles"] == ["APPROS"] and ctx["actif"] and ctx["simule"]
+    assert rbac.niveau_sens(rbac.VUE_VALIDATION, "ACHAT", ctx) == rbac.MODIFICATION
+    assert rbac.niveau_sens(rbac.VUE_VALIDATION, "VENTE", ctx) == rbac.AUCUN
+    assert rbac.niveau_vue(rbac.VUE_GESTION, ctx) == rbac.AUCUN
+    assert rbac.contexte_simule(roles=["FINANCE", "N_IMPORTE"])["roles"] == ["FINANCE"]
+    assert rbac.contexte_simule(utilisateur="personne@x")["roles"] == []
+
+    def panne(u):
+        raise RuntimeError("base indisponible")
+    repository.roles_utilisateur = panne
+    ctx = rbac.contexte_simule(utilisateur="a@x")
+    assert ctx["roles"] == [] and ctx["indisponible"]        # jamais d'ouverture
+
+
+def test_chaque_action_est_enregistree_au_nom_de_la_personne_reelle():
+    signaux = []
+    at = _app_apercu(signaux)
+    # Une action = un enregistrement ; pas de battement juste derrière.
+    assert len(signaux) == 1
+    session, qui, vue, action = signaux[0]
+    assert (qui, action) == ("appro@emotors.com", True) and vue == "Scans à valider"
+    # Pendant un aperçu, c'est toujours l'administrateur qui est enregistré.
+    next(s for s in at.sidebar.selectbox if s.key == "apercu_choix").set_value(
+        "personne:paul.appro@emotors.com").run()
+    assert {s[1] for s in signaux} == {"appro@emotors.com"}
+    assert {s[0] for s in signaux} == {session}             # une seule session
+    assert len([s for s in signaux if s[3]]) >= 2
+
+
+def test_onglet_connexions():
+    from bl_core import repository
+    signaux = []
+    _stub(repository)
+    maintenant = MAINTENANT
+    repository.connexions_en_cours = lambda minutes=5: pd.DataFrame([
+        {"utilisateur": "paul.appro@emotors.com", "roles": "APPROS",
+         "derniere_vue": "Scans à valider", "nb_actions": 14, "debut": maintenant,
+         "duree_s": 1260, "inactif_s": 40},
+        {"utilisateur": "marie.finance@emotors.com", "roles": "FINANCE",
+         "derniere_vue": "Bordereaux de livraison", "nb_actions": 3,
+         "debut": maintenant, "duree_s": 4000, "inactif_s": 900}])
+    repository.stats_connexions = lambda dmin=None, dmax=None, u="": pd.DataFrame([
+        {"utilisateur": "paul.appro@emotors.com", "sessions": 6, "jours": 4,
+         "premiere": maintenant, "derniere": maintenant, "duree_s": 7500, "actions": 210}])
+    repository.connexions_par_jour = lambda dmin=None, dmax=None, u="": pd.DataFrame([
+        {"jour": AJD, "personnes": 1, "sessions": 2, "actions": 30},
+        {"jour": AJD - datetime.timedelta(days=1), "personnes": 1, "sessions": 4,
+         "actions": 180}])
+    repository.vues_consultees = lambda dmin=None, dmax=None, u="": pd.DataFrame([
+        {"vue": "Scans à valider", "actions": 150, "personnes": 1},
+        {"vue": "Gestion", "actions": 60, "personnes": 1}])
+    repository.historique_connexions = (
+        lambda dmin=None, dmax=None, u="", limite=1000: pd.DataFrame([
+            {"utilisateur": "paul.appro@emotors.com", "roles": "APPROS",
+             "debut": maintenant, "fin": maintenant, "duree_s": 1260, "nb_actions": 14,
+             "derniere_vue": "Scans à valider",
+             "vues": {"Scans à valider": 10, "Gestion": 4}}]))
+    repository.lister_personnes = lambda: pd.DataFrame(
+        columns=["email", "nom", "code_gestionnaire", "roles"])
+    repository.connexions_disponibles = lambda: True
+    repository.signaler_connexion = lambda *a, **k: signaux.append(a)
+    at = AppTest.from_file(str(ROOT / "src/app_administration/app.py"),
+                           default_timeout=30)
+    at.session_state["nav_vue"] = "Gestion"
+    at.session_state["gestion_onglet"] = "👥 Connexions"
+    at.run()
+    assert not at.exception, at.exception
+    mesures = {m.label: m.value for m in at.metric}
+    assert mesures["Personnes connectées"] == "2"
+    assert mesures["dont actives (5 dernières minutes)"] == "1"
+    assert mesures["Sessions"] == "6" and mesures["Temps passé"] == "2 h 05"
+    assert mesures["Durée moyenne d'une session"] == "20 min"
+    presents = at.dataframe[0].value
+    assert list(presents["État"]) == ["🟢 active", "🟡 inactive depuis 15 min"]
+    assert list(at.dataframe[2].value["Vue"]) == ["Scans à valider",
+                                                  "Gestion et paramètres"]
+    assert "Scans à valider (10), Gestion et paramètres (4)" in list(
+        at.dataframe[3].value["Vues"])
